@@ -47,13 +47,19 @@ npm run tauri dev
 npm run tauri build
 ```
 
-预期产物位于：
+产物位于：
 
 ```text
-src-tauri/target/release/bundle/nsis/
+src-tauri/target/release/bundle/nsis/MaimaiLab_0.1.0-preview_x64-setup.exe
 ```
 
-未实际在 Windows 执行成功前，本仓库不会声称已生成 `.exe` 或提供 SHA256。未签名安装包会触发系统提示，这是正常现象；不要指导用户关闭系统安全机制。
+v0.1.0-preview 已在一台 Windows x64 实机完成 release 构建、静默安装、启动建库和卸载冒烟。安装包大小为 `2,470,574` 字节，SHA256 为：
+
+```text
+b76cbf404db3fb4268c4bc1da2f7cb462859434ef3af05502fde7affd9b8b97a
+```
+
+该安装包尚未进行商业代码签名，首次运行可能出现未知发布者或 SmartScreen 提示；不要通过关闭系统安全机制来绕过风险。完整工具链排障与校验记录见 [`docs/QA_REPORT.md`](docs/QA_REPORT.md)。
 
 ## 测试与质量命令
 
@@ -83,7 +89,7 @@ cargo test
 | --- | --- |
 | ![导入](docs/screenshots/import.png) | ![成绩卡](docs/screenshots/card-workshop.png) |
 
-以上为浏览器生产构建截图；桌面安装包仍需在 Windows 上执行 Tauri 打包验收。
+以上为浏览器生产构建截图；Windows 安装、启动和数据库初始化冒烟结果见 QA 报告。
 
 ## 数据来源与隐私
 

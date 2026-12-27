@@ -19,10 +19,15 @@
 - 产品、架构、数据源、评分规则、隐私、UI、QA 和交接文档。
 - 五张生产构建浏览器走查截图。
 - GitHub Actions 前端与 Rust 检查工作流。
+- Windows x64 NSIS 安装包实机构建，以及静默安装、启动建库和卸载冒烟记录。
+
+### 修复
+
+- 修复 `get_bundle` 未将 `DbError` 转换为 Tauri command 所需 `String` 错误类型的 Windows 完整构建错误。
 
 ### 已知未完成
 
-- 未生成或验证 Windows NSIS 安装包。
+- Windows 安装包尚未进行商业代码签名和 SmartScreen 信誉验证。
 - 水鱼 OAuth/PKCE、真实 OCR、Windows 凭据存储、DXRating 标签和完整别名映射尚未完成。
 - Rating 历史快照表尚未在同步流程中写入；总览曲线为近期单曲 Rating 观测。
-- 未完成真实账号授权联调、大数据量性能基准和安装包代码签名。
+- 未完成真实账号授权联调、大数据量性能基准、多 Windows 版本兼容和自动更新验收。

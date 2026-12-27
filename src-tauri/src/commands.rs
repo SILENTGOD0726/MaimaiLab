@@ -22,7 +22,7 @@ pub fn bootstrap(
 #[tauri::command]
 pub fn get_bundle(state: tauri::State<'_, DbState>) -> Result<Value, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    db::bundle(&conn)
+    Ok(db::bundle(&conn)?)
 }
 
 #[tauri::command]

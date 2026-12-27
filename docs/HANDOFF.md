@@ -12,9 +12,10 @@
 - Tauri command、Rust SQLite migration、演示数据、导入去重、目标和设置持久化。
 - B35/B15、Rating 模拟、曲库/成绩/计划/分析/导入/成绩卡/设置等主要页面。
 - 前端测试、Rust 核心测试脚本、CI 配置、导入模板、测试样本和 QA 截图。
+- Windows release 主程序、NSIS 安装包、安装包 SHA256 和本机安装/启动/卸载冒烟记录。
 - README、产品、架构、数据源、评分规则、隐私、UI、QA 文档。
 
-当前**不能**声称已经交付 Windows 安装包；云主机缺少完整 Tauri Linux GUI 构建依赖，且未在 Windows 设备执行打包。
+Windows 安装包已在 MSI 实机构建并验证，但**未做商业代码签名**；不能声称已通过 SmartScreen 信誉、所有 Windows 版本或自动更新验收。详见 [`QA_REPORT.md`](QA_REPORT.md) 的 “Windows Tauri release 与安装包” 小节。
 
 ## 2. 目录地图
 
@@ -93,17 +94,26 @@ npm run tauri dev
 
 ### Windows 打包
 
+推荐使用最新 MSVC Build Tools + Windows SDK，或完整的现代 MSYS2 MinGW-w64 工具链：
+
 ```powershell
+npm ci
 npm run tauri build
 ```
 
-NSIS 产物预期在：
+NSIS 产物位于：
 
 ```text
-src-tauri\target\release\bundle\nsis\
+src-tauri\target\release\bundle\nsis\MaimaiLab_0.1.0-preview_x64-setup.exe
 ```
 
-未实际构建前不要填写 SHA256 或声称安装包已测试。
+本次实际产物大小为 `2,470,574` 字节，SHA256 为：
+
+```text
+b76cbf404db3fb4268c4bc1da2f7cb462859434ef3af05502fde7affd9b8b97a
+```
+
+打包机旧 MinGW/Binutils 与 Tauri 自动下载 NSIS 的网络问题、文件 SHA1 和处理方式见 QA 报告。不要把临时 API-set 导入库补丁误认为应用运行时依赖；正常升级工具链后应优先使用标准环境。
 
 ## 4. 测试入口
 
@@ -126,9 +136,10 @@ cargo test
 
 ## 5. 下一阶段建议切入顺序
 
-1. **Windows 真机构建验收**
-   - 同步源码到 Windows；安装 MSVC/WebView2；执行 `npm ci`、`npm run tauri dev`、`npm run tauri build`。
-   - 修复可能的 Windows 路径、NSIS、图标、WebView2 CSP 问题；记录安装包哈希。
+1. **Windows 分发加固**
+   - 已完成一台 Windows 实机的 release 构建、NSIS 静默安装、启动建库和卸载冒烟。
+   - 后续若公开分发，应配置 OV/EV 代码签名、验证 SmartScreen、补充自动更新签名与多 Windows 版本测试；当前安装包为未签名预览产物。
+   - 为 `commands.rs` 增加可在 Windows/Linux 编译的 command 层测试，避免 `get_bundle` 这类 `DbError`/`String` 转换错误再次只在完整 Tauri 构建中暴露。
 
 2. **Tauri 命令层补测与评分统一**
    - `simulate_target` 已在 Rust 领域层实现并有测试，但尚未暴露为 command；当前 UI 模拟器调用 TypeScript 版本。
