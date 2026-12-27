@@ -1,0 +1,21 @@
+{
+  "exportVersion": 1,
+  "exportedAt": "2026-12-28T00:00:00+08:00",
+  "profile": {
+    "displayName": "Fixture Player",
+    "region": "CN"
+  },
+  "scores": [
+    {
+      "title": "Fixture Known Song",
+      "type": "SD",
+      "difficulty": "master",
+      "constantX10": 137,
+      "achievementBp": 1005000,
+      "fc": "ap+",
+      "fs": "fdx+",
+      "playedAt": "2026-12-20T10:00:00+08:00"
+    }
+  ],
+  "goals": []
+}

@@ -1,0 +1,18 @@
+{
+  "format": "maimailab-import-v1",
+  "version": 1,
+  "scores": [
+    {
+      "source": "manual",
+      "song_title": "示例曲",
+      "artist": "Example Artist",
+      "chart_type": "DX",
+      "difficulty_index": 3,
+      "achievement": "100.1234",
+      "played_at": "2026-12-28T20:00:00+08:00",
+      "dx_score": 2500,
+      "fc": "",
+      "fs": ""
+    }
+  ]
+}

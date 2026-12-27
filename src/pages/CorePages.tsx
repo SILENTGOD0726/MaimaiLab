@@ -1,0 +1,333 @@
+import { useMemo, useState } from 'react'
+import { addGoal, deleteScore } from '../services/api'
+import {
+  DIFFICULTY_NAMES, formatAchievement, formatConstant, formatDate, gradeName,
+  nextAchievementTargets, simulateChart, singleRating
+} from '../domain/rating'
+import type { B50Item, ChartRow, ScoreRow } from '../domain/types'
+import { Card, DiffBadge, Drawer, Empty, Stat, Tag, ChartLine } from '../components/ui'
+import { DIFF_OPTIONS, type PageProps } from './common'
+
+function B50Card({ item, onClick }: { item: B50Item; onClick?: () => void }) {
+  return (
+    <button className={`chart-card ${item.group}`} onClick={onClick} title={item.title}>
+      <span className="rank">#{item.rankPosition}</span>
+      <div className="song">{item.title}</div>
+      <div className="meta">
+        <DiffBadge index={item.difficultyIndex} display={item.levelDisplay} />
+        <span style={{ marginLeft: 8 }}>{formatConstant(item.constantX10)}</span>
+      </div>
+      <div className="ach">{formatAchievement(item.achievement1e4)}</div>
+      <div className="rating mono">{item.rating}</div>
+      {item.achievement1e4 >= 1_005_000 && <div className="fc">{gradeName(item.achievement1e4)}</div>}
+    </button>
+  )
+}
+
+export function OverviewPage({ bundle, onBundle, notify }: PageProps) {
+  const [detail, setDetail] = useState<ScoreRow | null>(null)
+  const scores = bundle.scores
+  const apCount = scores.filter((s) => ['AP', 'AP+'].includes((s.fc ?? '').toUpperCase())).length
+  const playedCharts = new Set(scores.map((s) => s.chartId).filter(Boolean)).size
+  const recent = scores.slice(0, 14).reverse()
+  const trend = recent.map((s) => s.reportedRating ?? singleRating(s.constantX10, s.achievement1e4, s.fc) ?? 0)
+  const labels = recent.map((s) => formatDate(s.playedAt ?? s.observedAt).slice(5))
+
+  const recommendations = useMemo(() => {
+    return scores
+      .filter((s) => s.chartId && s.constantX10 && s.achievement1e4 < 1_005_000)
+      .map((s) => {
+        const target = nextAchievementTargets(s.achievement1e4)[0]
+        if (!target) return null
+        const sim = simulateChart(scores, s.chartId!, target)
+        return { score: s, target, ...sim }
+      })
+      .filter((x): x is NonNullable<typeof x> => !!x && x.delta > 0)
+      .sort((a, b) => b.delta - a.delta || (b.targetRating ?? 0) - (a.targetRating ?? 0))
+      .slice(0, 3)
+  }, [scores])
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div>
+          <h2>总览</h2>
+          <p>当前 B50 由本地成绩实时计算；来源 Rating 与本地估算并列保留，不把二者强行改成同一个数字。</p>
+        </div>
+        <div className="actions">
+          <Tag tone={bundle.profile?.demo ? 'gold' : 'green'}>{bundle.profile?.demo ? '合成演示数据' : '本地档案'}</Tag>
+          <Tag>{bundle.settings?.server ?? 'CN'} · 国服版本需在设置确认</Tag>
+        </div>
+      </div>
+
+      <div className="grid cols-4">
+        <Stat label="当前 Rating" value={bundle.b50.total || '—'} tone="cyan" sub={`B35 ${bundle.b50.oldTotal} + B15 ${bundle.b50.newTotal}`} />
+        <Stat label="已贡献谱面" value={`${bundle.b50.old.length + bundle.b50.new.length}`} sub={`B35 ${bundle.b50.old.length}/35 · B15 ${bundle.b50.new.length}/15`} />
+        <Stat label="已玩不同谱面" value={playedCharts} sub={`成绩观察 ${scores.length} 条`} />
+        <Stat label="AP / AP+" value={apCount} tone="gold" sub="仅按来源 FC 或人工确认统计" />
+      </div>
+
+      {!scores.length ? (
+        <Empty title="还没有成绩" action={<><a className="btn primary" href="#/import">导入成绩</a><a className="btn" href="#/library">浏览曲库</a></>}>
+          可先使用 CSV/JSON 模板，或在导入页录入一条手动成绩。空库不会显示伪造的成长曲线。
+        </Empty>
+      ) : (
+        <>
+          <div className="grid cols-2">
+            <Card title="近期单曲 Rating 观测" extra={<Tag>非历史总 Rating 快照</Tag>}>
+              <ChartLine points={trend} labels={labels} />
+              <p className="hint">这里按成绩的游玩时间展示单曲 Rating；版本规则变化和 B50 替换不会被误记为当天进步。</p>
+            </Card>
+            <Card title="最值得尝试的净增量">
+              {recommendations.length ? (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                  {recommendations.map((r) => (
+                    <div key={r.score.id} className="goal-item">
+                      <div className="goal-row">
+                        <div className="goal-title">{r.score.title}</div>
+                        <DiffBadge index={r.score.difficultyIndex} display={r.score.levelDisplay} />
+                        <Tag tone="cyan">+{r.delta}</Tag>
+                      </div>
+                      <div className="hint">
+                        {formatAchievement(r.score.achievement1e4)} → {formatAchievement(r.target)}，
+                        目标单曲约 {r.targetRating ?? '未知'}；净增基于当前 B50 重排估算。
+                      </div>
+                      <div className="actions">
+                        <button className="btn small" onClick={async () => {
+                          try {
+                            onBundle(await addGoal({ chartId: r.score.chartId, title: r.score.title, targetKind: 'achievement', targetAchievement1e4: r.target, tags: '稳妥推分' }))
+                            notify('已加入训练计划', 'success')
+                          } catch (e) { notify(String(e), 'error') }
+                        }}>加入计划</button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              ) : <Empty title="暂无正收益推荐">可能已接近上限，或缺少可靠定数/分组。可前往 B50 模拟器查看目标。</Empty>}
+            </Card>
+          </div>
+
+          <Card title="B35 / B15 速览" extra={<a className="btn small" href="#/b50">打开 B50</a>}>
+            <div className="b50-grid">
+              {[...bundle.b50.old.slice(0, 5), ...bundle.b50.new.slice(0, 5)].map((item) => (
+                <B50Card key={`${item.group}-${item.scoreId}`} item={item} onClick={() => setDetail(scores.find((s) => s.id === item.scoreId) ?? null)} />
+              ))}
+            </div>
+          </Card>
+        </>
+      )}
+
+      <Drawer open={!!detail} onClose={() => setDetail(null)} title={detail?.title}>
+        {detail && <ScoreDetail score={detail} />}
+      </Drawer>
+    </div>
+  )
+}
+
+function ScoreDetail({ score }: { score: ScoreRow }) {
+  return (
+    <dl className="kv">
+      <dt>难度</dt><dd><DiffBadge index={score.difficultyIndex} display={score.levelDisplay} /></dd>
+      <dt>达成率</dt><dd className="mono">{formatAchievement(score.achievement1e4)}（{gradeName(score.achievement1e4)}）</dd>
+      <dt>定数</dt><dd>{formatConstant(score.constantX10)}</dd>
+      <dt>DX 分</dt><dd>{score.dxScore ?? '未提供'}</dd>
+      <dt>FC / FS</dt><dd>{[score.fc, score.fs].filter(Boolean).join(' / ') || '未提供'}</dd>
+      <dt>来源</dt><dd><Tag>{score.sourceKind}</Tag></dd>
+      <dt>游玩时间</dt><dd>{formatDate(score.playedAt)}</dd>
+      <dt>B50 分组</dt><dd>{score.b50Group === 'old' ? '旧曲组' : score.b50Group === 'new' ? '新曲组' : '未知，不猜 SD/DX'}</dd>
+    </dl>
+  )
+}
+
+export function LibraryPage({ bundle, onBundle, notify }: PageProps) {
+  const [q, setQ] = useState('')
+  const [diff, setDiff] = useState('')
+  const [type, setType] = useState('')
+  const [group, setGroup] = useState('')
+  const [selected, setSelected] = useState<ChartRow | null>(null)
+
+  const rows = useMemo(() => {
+    const query = q.trim().toLowerCase()
+    return bundle.charts.filter((c) => {
+      if (diff && c.difficultyIndex !== Number(diff)) return false
+      if (type && c.chartType !== type) return false
+      if (group && c.b50Group !== group) return false
+      if (query && !`${c.title} ${c.artist ?? ''}`.toLowerCase().includes(query)) return false
+      return true
+    }).sort((a, b) => a.title.localeCompare(b.title) || a.difficultyIndex - b.difficultyIndex)
+  }, [bundle.charts, q, diff, type, group])
+
+  return (
+    <div className="page">
+      <div className="page-head"><div><h2>曲库</h2><p>选项由当前数据库实际生成；未知定数和 B50 分组会明确标记，不使用显示等级冒充定数。</p></div></div>
+      <div className="card">
+        <div className="filter-bar">
+          <div className="field"><label>搜索曲名 / 艺术家</label><input className="input" value={q} onChange={(e) => setQ(e.target.value)} placeholder="支持大小写与空格模糊匹配" /></div>
+          <div className="field"><label>难度</label><select className="input" value={diff} onChange={(e) => setDiff(e.target.value)}>{DIFF_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select></div>
+          <div className="field"><label>类型</label><select className="input" value={type} onChange={(e) => setType(e.target.value)}><option value="">全部</option><option value="SD">SD</option><option value="DX">DX</option><option value="UTAGE">宴</option></select></div>
+          <div className="field"><label>B50 分组</label><select className="input" value={group} onChange={(e) => setGroup(e.target.value)}><option value="">全部</option><option value="old">旧曲</option><option value="new">新曲</option><option value="unknown">未知</option></select></div>
+          <button className="btn ghost" onClick={() => { setQ(''); setDiff(''); setType(''); setGroup('') }}>重置</button>
+        </div>
+      </div>
+      <div className="table-wrap">
+        <table className="data">
+          <thead><tr><th>曲目</th><th>类型</th><th>难度</th><th>定数</th><th>物量</th><th>分组</th><th>版本/来源</th></tr></thead>
+          <tbody>
+            {rows.slice(0, 500).map((c) => (
+              <tr key={c.chartId} onClick={() => setSelected(c)} style={{ cursor: 'pointer' }}>
+                <td className="title-cell"><div className="title-main">{c.title}</div><div className="title-sub">{c.artist ?? '未知艺术家'}</div></td>
+                <td>{c.chartType}</td>
+                <td><DiffBadge index={c.difficultyIndex} display={c.levelDisplay} /></td>
+                <td className="num">{formatConstant(c.constantX10)}</td>
+                <td className="num">{c.notesTotal ?? '—'}</td>
+                <td><Tag tone={c.b50Group === 'old' ? 'cyan' : c.b50Group === 'new' ? 'gold' : ''}>{c.b50Group}</Tag></td>
+                <td>{c.availability}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {!rows.length && <Empty title="没有匹配谱面">可在导入页同步 LXNS 公共曲库，或导入包含曲名的成绩。</Empty>}
+      </div>
+      <div className="hint">显示前 500 条，共 {rows.length} 条；虚拟滚动将在更大曲库性能优化阶段加入。</div>
+
+      <Drawer open={!!selected} onClose={() => setSelected(null)} title={selected?.title}>
+        {selected && (
+          <>
+            <dl className="kv">
+              <dt>艺术家</dt><dd>{selected.artist}</dd>
+              <dt>难度</dt><dd><DiffBadge index={selected.difficultyIndex} display={selected.levelDisplay} /></dd>
+              <dt>定数</dt><dd>{formatConstant(selected.constantX10)}</dd>
+              <dt>类型</dt><dd>{selected.chartType}</dd>
+              <dt>物量</dt><dd>{selected.notesTotal ?? '未知'}（T/H/S/Touch/Break：{[selected.tap, selected.hold, selected.slide, selected.touch, selected.break].map((x) => x ?? '—').join(' / ')}）</dd>
+              <dt>谱师</dt><dd>{selected.noteDesigner ?? '未知'}</dd>
+              <dt>B50 分组</dt><dd>{selected.b50Group}；分组规则版本需按国服确认</dd>
+            </dl>
+            <button className="btn primary" onClick={async () => {
+              try {
+                onBundle(await addGoal({ chartId: selected.chartId, title: selected.title, targetKind: 'custom', tags: '曲库加入' }))
+                notify('已加入训练计划', 'success')
+              } catch (e) { notify(String(e), 'error') }
+            }}>加入训练计划</button>
+          </>
+        )}
+      </Drawer>
+    </div>
+  )
+}
+
+export function ScoresPage({ bundle, onBundle, notify }: PageProps) {
+  const [q, setQ] = useState('')
+  const [source, setSource] = useState('')
+  const [diff, setDiff] = useState('')
+  const rows = bundle.scores.filter((s) => {
+    if (q && !s.title.toLowerCase().includes(q.toLowerCase())) return false
+    if (source && s.sourceKind !== source) return false
+    if (diff && s.difficultyIndex !== Number(diff)) return false
+    return true
+  })
+  return (
+    <div className="page">
+      <div className="page-head"><div><h2>成绩</h2><p>成绩是按观察保存的最佳/同步记录；远程来源不会被本地删除操作修改。</p></div></div>
+      <div className="card">
+        <div className="filter-bar">
+          <input className="input" placeholder="搜索曲名" value={q} onChange={(e) => setQ(e.target.value)} />
+          <select className="input" value={diff} onChange={(e) => setDiff(e.target.value)}>{DIFF_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select>
+          <select className="input" value={source} onChange={(e) => setSource(e.target.value)}>
+            <option value="">全部来源</option><option value="manual">手动</option><option value="csv">CSV</option><option value="json">JSON</option><option value="lxns">LXNS</option><option value="demo">演示</option>
+          </select>
+          <span />
+          <span />
+        </div>
+      </div>
+      <div className="table-wrap">
+        <table className="data">
+          <thead><tr><th>曲目</th><th>难度</th><th>达成率</th><th>DX</th><th>FC/FS</th><th>单曲 Rating</th><th>来源</th><th>时间</th><th /></tr></thead>
+          <tbody>
+            {rows.map((s) => {
+              const rating = s.reportedRating ?? singleRating(s.constantX10, s.achievement1e4, s.fc)
+              return (
+                <tr key={s.id}>
+                  <td className="title-cell"><div className="title-main">{s.title}</div><div className="title-sub">{s.chartType}</div></td>
+                  <td><DiffBadge index={s.difficultyIndex} display={s.levelDisplay} /></td>
+                  <td className="num"><strong>{formatAchievement(s.achievement1e4)}</strong><div className="title-sub">{gradeName(s.achievement1e4)}</div></td>
+                  <td className="num">{s.dxScore ?? '—'}</td>
+                  <td>{[s.fc, s.fs].filter(Boolean).join('/') || '—'}</td>
+                  <td className="num">{rating ?? '未知'}</td>
+                  <td><Tag>{s.sourceKind}</Tag></td>
+                  <td className="num">{formatDate(s.playedAt ?? s.observedAt)}</td>
+                  <td>{['manual', 'csv', 'json', 'demo'].includes(s.sourceKind) && (
+                    <button className="btn small danger" onClick={async () => {
+                      if (!window.confirm(`删除本地成绩「${s.title}」？此操作仅影响本机数据库。`)) return
+                      try { onBundle(await deleteScore(s.id)); notify('已删除', 'success') } catch (e) { notify(String(e), 'error') }
+                    }}>删除</button>
+                  )}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+        {!rows.length && <Empty title="没有符合条件的成绩" />}
+      </div>
+    </div>
+  )
+}
+
+export function B50Page({ bundle }: PageProps) {
+  const [tab, setTab] = useState<'old' | 'new'>('old')
+  const [chartId, setChartId] = useState(bundle.b50.old[0]?.chartId ?? bundle.scores[0]?.chartId ?? '')
+  const [target, setTarget] = useState(1_005_000)
+  const chart = bundle.scores.find((s) => s.chartId === chartId)
+  const sim = chart?.chartId ? simulateChart(bundle.scores, chart.chartId, target) : null
+  const items = tab === 'old' ? bundle.b50.old : bundle.b50.new
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <div><h2>B50 与 Rating 模拟</h2><p>B35/B15 按规则集独立排序；未知分组或缺定数的谱面不会被 SD/DX 名称猜测。</p></div>
+        <div className="actions">
+          <Tag tone="cyan">B35 {bundle.b50.oldTotal}</Tag><Tag tone="gold">B15 {bundle.b50.newTotal}</Tag>
+          <Tag>总计 {bundle.b50.total}</Tag>
+        </div>
+      </div>
+      {(bundle.b50.unknownGroupCount > 0 || bundle.b50.missingConstantCount > 0) && (
+        <Card><p className="hint">当前覆盖状态：{bundle.b50.coverage}；未知分组 {bundle.b50.unknownGroupCount} 条，缺定数/来源 Rating {bundle.b50.missingConstantCount} 条。B50 仅分析可验证记录。</p></Card>
+      )}
+      <div className="grid cols-2">
+        <Card title="模拟器（不写入真实成绩）">
+          <div className="grid" style={{ gap: 12 }}>
+            <div className="field"><label>谱面</label>
+              <select className="input" value={chartId} onChange={(e) => setChartId(e.target.value)}>
+                {bundle.scores.filter((s) => s.chartId).map((s) => <option key={s.chartId} value={s.chartId!}>{s.title} · {DIFFICULTY_NAMES[s.difficultyIndex]}</option>)}
+              </select>
+            </div>
+            <div className="field"><label>目标达成率：{formatAchievement(target)}</label>
+              <input type="range" min={chart?.achievement1e4 ?? 0} max="1005000" step="1" value={target} onChange={(e) => setTarget(Number(e.target.value))} />
+            </div>
+            <div className="actions">
+              {[990000, 995000, 1_000_000, 1_004_999, 1_005_000].map((v) => <button key={v} className={`btn small ${target === v ? 'active' : ''}`} onClick={() => setTarget(v)}>{formatAchievement(v)}</button>)}
+            </div>
+            {sim && (
+              <div className="grid cols-3">
+                <Stat label="当前总分" value={sim.before} />
+                <Stat label="模拟总分" value={sim.after} tone="cyan" />
+                <Stat label="净增" value={sim.delta >= 0 ? `+${sim.delta}` : sim.delta} tone={sim.delta > 0 ? 'gold' : ''} />
+              </div>
+            )}
+            <p className="hint">同一谱面会更新原最佳后重排，不会重复占用名额；101% 不突破 100.5% Rating cap。AP +1 仅在来源 FC 或人工确认时计算。</p>
+          </div>
+        </Card>
+        <Card title="组内门槛">
+          <div className="kv">
+            <dt>B35 最低</dt><dd>{bundle.b50.old.at(-1) ? `${bundle.b50.old.at(-1)!.rating} · ${bundle.b50.old.at(-1)!.title}` : '未满 35 首'}</dd>
+            <dt>B15 最低</dt><dd>{bundle.b50.new.at(-1) ? `${bundle.b50.new.at(-1)!.rating} · ${bundle.b50.new.at(-1)!.title}` : '未满 15 首'}</dd>
+            <dt>估算说明</dt><dd>来源单曲 Rating 优先；本地估算使用可配置社区规则，国服版本/AP 规则需复核。</dd>
+          </div>
+        </Card>
+      </div>
+      <Card extra={<div className="actions"><button className={`btn small ${tab === 'old' ? 'active' : ''}`} onClick={() => setTab('old')}>B35</button><button className={`btn small ${tab === 'new' ? 'active' : ''}`} onClick={() => setTab('new')}>B15</button></div>}>
+        <div className="b50-grid">{items.map((i) => <B50Card key={i.scoreId} item={i} />)}</div>
+        {!items.length && <Empty title="该组暂无可验证成绩" />}
+      </Card>
+    </div>
+  )
+}
