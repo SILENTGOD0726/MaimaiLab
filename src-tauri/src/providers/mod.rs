@@ -10,7 +10,7 @@ pub const LXNS_BASE: &str = "https://maimai.lxns.net/api/v0";
 pub async fn fetch_lxns_song_list() -> Result<Value, String> {
     let url = format!("{LXNS_BASE}/maimai/song/list?notes=true");
     let client = reqwest::Client::builder()
-        .user_agent("MaimaiLab/0.1.2-preview (local personal tool)")
+        .user_agent("MaimaiLab/0.1.4-preview (local personal tool)")
         .timeout(std::time::Duration::from_secs(20))
         .build()
         .map_err(|e| format!("HTTP 客户端初始化失败: {e}"))?;
@@ -35,7 +35,7 @@ pub async fn fetch_lxns_player_scores(token: &str) -> Result<Value, String> {
     }
     let url = format!("{LXNS_BASE}/user/maimai/player/scores");
     let client = reqwest::Client::builder()
-        .user_agent("MaimaiLab/0.1.2-preview (local personal tool)")
+        .user_agent("MaimaiLab/0.1.4-preview (local personal tool)")
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| format!("HTTP 客户端初始化失败: {e}"))?;

@@ -19,7 +19,7 @@
 - 仅通过官方 OAuth 授权码 + PKCE S256 获得，范围只有只读 `openid prober.records.read`。**绝不索取水鱼密码、Cookie、JWT 或 Import-Token**，程序不具备上传或修改水鱼成绩的权限。
 - 本地令牌文件：`divingfish-oauth.json`，包含 `access_token`、`refresh_token`、`expires_at`、`saved_at`、`scope`。经二进制扫描实测，**SQLite 数据库文件中不含 access_token 或 refresh_token 字节**；`export_backup` 导出 JSON 不含任何水鱼令牌字段；前端状态命令仅返回 `connected`/`accessTokenValid`/`expiresAt`/`scope`/`hasRefreshToken`/`busy`，前端永远拿不到原始 token 字符串。
 - **明文存储风险如实告知**：`divingfish-oauth.json` 目前是**未加密的本地 JSON 文件**（未使用 Windows DPAPI 或 Credential Manager 加密），安全性依赖 Windows 用户账户目录 ACL 保护。请勿共享系统账户，也不要把该文件或整个 `%LOCALAPPDATA%\net.maimailab.desktop` 目录打包发给别人或上传到网盘公开链接。若怀疑泄露，到水鱼查分器授权管理页撤销授权并在本应用点「断开并撤销授权」。
-- **主动撤销**：点击「断开并撤销授权」时，后端在互斥保护下请求水鱼 `revoke` 端点撤销令牌并删除本地文件。已同步到本地数据库的 1,908 条等历史成绩**保留不删**（成绩属于你自己的本地记录）。注意 Access Token 为无状态令牌，官方机制下最长约 15 分钟自然失效；Refresh Token 服务端撤销已实测立即返回 `invalid_grant` 失效。
+- **主动撤销**：点击「断开并撤销授权」时，后端进入 `busy` 互斥并持 `token_lock`，**先删除本地 `divingfish-oauth.json` 及残留 `.tmp` 文件，再尽力请求水鱼 `revoke` 端点撤销远端令牌**；即使断网或撤销接口失败，本机令牌也已清除，界面恢复未连接并弹出说明。已同步到本地数据库的 1,908 条等历史成绩**保留不删**（成绩属于你自己的本地记录）。注意 Access Token 为无状态令牌，官方机制下最长约 15 分钟自然失效；Refresh Token 服务端撤销已实测立即返回 `invalid_grant` 失效。
 
 ## 3. 网络请求与开关范围
 

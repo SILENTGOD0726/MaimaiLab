@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { APP_VERSION } from '../version'
 import {
   cancelDivingFishOAuth, clearDemo, connectAndSyncDivingFish, disconnectDivingFish, exportBundle,
   getDivingFishStatus, importCatalogData, importRecords, isTauri, refreshLxnsCatalog, reorderGoals as apiReorderGoals,
@@ -631,7 +632,7 @@ export function SettingsPage({ bundle, onBundle, notify, onReset }: PageProps & 
       </div>
       <Card title="版本与来源">
         <dl className="kv">
-          <dt>MaimaiLab</dt><dd>0.1.2-preview</dd>
+          <dt>MaimaiLab</dt><dd>{APP_VERSION}</dd>
           <dt>当前规则实现</dt><dd>{bundle.ruleset?.displayName ? String(bundle.ruleset.displayName) : String(bundle.settings?.ruleset ?? 'auto')}</dd>
           <dt>规则口径说明</dt><dd>默认采用 DXRating 当前开源口径：AP/AP+ 在向下取整后 +1，并参与每谱面最佳和 B15/B35 排序；AWMC 文档曾表述“先选再加分”，社区资料对此存在差异，可在上方切换规则或关闭 AP 加成口径。</dd>
           <dt>LXNS</dt><dd><a href="https://maimai.lxns.net/docs/api/maimai" target="_blank" rel="noreferrer">API 文档</a> · 公共曲库与个人只读 Token（X-User-Token）。</dd>

@@ -380,7 +380,7 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
 
     let mut chart_stmt = conn
         .prepare(
-            "SELECT c.id,c.song_id,s.title,s.artist,s.genre,s.bpm,c.chart_type,c.difficulty_index,
+            "SELECT c.id,c.song_id,CASE WHEN trim(s.title,' ' || char(0x3000))='' THEN '未命名曲目（曲名空白 · ' || COALESCE(NULLIF(s.artist,''), c.song_id) || '）' ELSE s.title END,s.artist,s.genre,s.bpm,c.chart_type,c.difficulty_index,
                     cr.level_display,cr.constant_x10,cr.notes_total,cr.tap,cr.hold,cr.slide,cr.touch,cr.break_count,
                     COALESCE(pcg.b50_group,'unknown'),c.availability,c.note_designer
              FROM charts c JOIN songs s ON s.id=c.song_id
@@ -572,7 +572,8 @@ fn find_or_create_chart(
     let mut stmt = tx
         .prepare(
             "SELECT c.id, COALESCE(s.artist,'') FROM charts c JOIN songs s ON s.id=c.song_id
-             WHERE s.normalized_title=?1 AND c.chart_type=?2 AND c.difficulty_index=?3 AND c.server='CN'",
+             WHERE s.normalized_title=?1 AND c.chart_type=?2 AND c.difficulty_index=?3 AND c.server='CN'
+               AND c.origin_version IS NOT NULL",
         )
         .map_err(|e| e.to_string())?;
     let mut candidates: Vec<(String, String)> = stmt
@@ -602,6 +603,21 @@ fn find_or_create_chart(
         return Ok((Some(id), false));
     }
 
+    // 正式谱面未唯一命中时，先复用同名/类型/难度已登记的手动占位谱面，避免撞 chart_mappings UNIQUE 或重复建孤儿行。
+    let manual_source_key = format!("manual:{normalized}:{chart_type}:{difficulty}");
+    let existing_placeholder: Option<String> = tx
+        .query_row(
+            "SELECT cm.local_chart_id FROM chart_mappings cm
+             WHERE cm.provider='manual' AND cm.source_chart_id=?1 AND cm.local_chart_id IS NOT NULL LIMIT 1",
+            params![manual_source_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(pid) = existing_placeholder {
+        return Ok((Some(pid), true));
+    }
+
     let ts = now();
     let song_id = new_id("song_local");
     let chart_id = new_id("chart_local");
@@ -628,7 +644,7 @@ fn find_or_create_chart(
     tx.execute(
         "INSERT INTO chart_mappings(id,provider,source_chart_id,local_chart_id,confidence,verification_status,reason,created_at,updated_at)
          VALUES (?1,'manual',?2,?3,0.2,'unresolved','同名/类型/难度未匹配到已知定数；已隔离为未知分组，后续刷新公共曲库会自动回填。',?4,?4)",
-        params![new_id("map"), format!("manual:{normalized}:{chart_type}:{difficulty}"), chart_id, ts],
+        params![new_id("map"), manual_source_key, chart_id, ts],
     )?;
     Ok((Some(chart_id), true))
 }
@@ -673,7 +689,9 @@ fn import_in_tx(
     let ts = now();
 
     for (idx, parsed) in records.into_iter().enumerate() {
-        let result = (|| -> Result<(), String> {
+        // 行级原子性：任一步失败回滚该行全部写入（含中途新建的占位 song/chart），避免提交半截孤儿行。
+        tx.execute_batch("SAVEPOINT ml_import_row").map_err(|e| e.to_string())?;
+        let result = (|| -> Result<(&'static str, bool), String> {
             let input = parsed.map_err(|m| m.to_string())?;
             let title = input.song_title.trim().to_string();
             if title.is_empty() {
@@ -687,11 +705,7 @@ fn import_in_tx(
             let chart_type = input.normalized_chart_type();
             let (chart_id, created_chart) =
                 find_or_create_chart(tx, &title, input.artist.as_deref(), &chart_type, difficulty)?;
-            if created_chart {
-                unresolved += 1;
-            } else if chart_type == "UTAGE" {
-                unresolved += 1;
-            }
+            let unresolved_flag = created_chart || chart_type == "UTAGE";
             let played_at = input.normalized_played_at().map_err(|e| e.to_string())?;
             let event_id = input.external_event_id.clone();
             let fc = normalize_fc(input.fc.as_deref());
@@ -725,8 +739,7 @@ fn import_in_tx(
                 .optional()
                 .map_err(|e| e.to_string())?;
             if exists.is_some() {
-                duplicates += 1;
-                return Ok(());
+                return Ok(("duplicate", unresolved_flag));
             }
             let requested_source = input.source_kind.as_deref().unwrap_or(source_kind);
             let effective_source = match requested_source {
@@ -745,11 +758,18 @@ fn import_in_tx(
                     effective_source, event_id, hash
                 ],
             ).map_err(|e| e.to_string())?;
-            inserted += 1;
-            Ok(())
+            Ok(("inserted", unresolved_flag))
         })();
-        if let Err(message) = result {
-            errors.push(json!({ "row": idx + 1, "message": message }));
+        match result {
+            Ok((kind, uflag)) => {
+                tx.execute_batch("RELEASE ml_import_row").map_err(|e| e.to_string())?;
+                if kind == "inserted" { inserted += 1; } else { duplicates += 1; }
+                if uflag { unresolved += 1; }
+            }
+            Err(message) => {
+                let _ = tx.execute_batch("ROLLBACK TO ml_import_row; RELEASE ml_import_row");
+                errors.push(json!({ "row": idx + 1, "message": message }));
+            }
         }
     }
 
@@ -1586,22 +1606,28 @@ fn rebind_unmatched_scores_tx(tx: &rusqlite::Transaction<'_>) -> DbResult<usize>
     // Remove now-unreferenced manual placeholder charts left behind by rebinding.
     tx.execute(
         "DELETE FROM chart_revisions WHERE chart_id IN (
-            SELECT c.id FROM charts c WHERE c.origin_version IS NULL AND c.id NOT LIKE 'demo_%'
+            SELECT c.id FROM charts c WHERE c.origin_version IS NULL AND c.id LIKE 'chart_local_%'
             AND NOT EXISTS (SELECT 1 FROM score_observations o WHERE o.chart_id=c.id)
-            AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=c.id))",
+            AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM play_attempts pa WHERE pa.chart_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM b50_items bi WHERE bi.chart_id=c.id))",
         [],
     )?;
     tx.execute(
         "DELETE FROM chart_mappings WHERE local_chart_id IN (
-            SELECT c.id FROM charts c WHERE c.origin_version IS NULL AND c.id NOT LIKE 'demo_%'
+            SELECT c.id FROM charts c WHERE c.origin_version IS NULL AND c.id LIKE 'chart_local_%'
             AND NOT EXISTS (SELECT 1 FROM score_observations o WHERE o.chart_id=c.id)
-            AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=c.id))",
+            AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM play_attempts pa WHERE pa.chart_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM b50_items bi WHERE bi.chart_id=c.id))",
         [],
     )?;
     tx.execute(
-        "DELETE FROM charts WHERE origin_version IS NULL AND id NOT LIKE 'demo_%'
+        "DELETE FROM charts WHERE origin_version IS NULL AND id LIKE 'chart_local_%'
          AND NOT EXISTS (SELECT 1 FROM score_observations o WHERE o.chart_id=charts.id)
-         AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=charts.id)",
+         AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=charts.id)
+         AND NOT EXISTS (SELECT 1 FROM play_attempts pa WHERE pa.chart_id=charts.id)
+         AND NOT EXISTS (SELECT 1 FROM b50_items bi WHERE bi.chart_id=charts.id)",
         [],
     )?;
     tx.execute("DELETE FROM songs WHERE origin_version IS NULL AND NOT EXISTS (SELECT 1 FROM charts c WHERE c.song_id=songs.id)", [])?;
@@ -2009,22 +2035,27 @@ fn find_divingfish_chart(
         return Ok(None);
     }
     if let Some(ext) = ext.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Some((id, lx_title)) = find_lxns_chart_and_title(conn, ext, chart_type, difficulty)? {
-            if title_compatible(&lx_title, record_title) {
-                return Ok(Some(id));
+        let try_lxns = |ext_key: &str, kind: &str| -> DbResult<Option<String>> {
+            if let Some((id, lx_title)) = find_lxns_chart_and_title(conn, ext_key, kind, difficulty)? {
+                if title_compatible(&lx_title, record_title) {
+                    return Ok(Some(id));
+                }
             }
-        }
+            Ok(None)
+        };
+        // DX 与 rebind 一致：先查 +10000 偏移键（基础 ID），再回退直等，消除两处优先级漂移。
         if chart_type == "DX" {
             if let Ok(n) = ext.parse::<u64>() {
                 if (10001..100000).contains(&n) {
                     let base_ext = (n - 10000).to_string();
-                    if let Some((id, lx_title)) = find_lxns_chart_and_title(conn, &base_ext, "DX", difficulty)? {
-                        if title_compatible(&lx_title, record_title) {
-                            return Ok(Some(id));
-                        }
+                    if let Some(id) = try_lxns(&base_ext, "DX")? {
+                        return Ok(Some(id));
                     }
                 }
             }
+        }
+        if let Some(id) = try_lxns(ext, chart_type)? {
+            return Ok(Some(id));
         }
     }
     find_lxns_chart_by_title(conn, record_title, chart_type, difficulty)
@@ -2579,6 +2610,133 @@ mod divingfish_db_tests {
                 [], |r| r.get(0),
             )?;
             assert!(bound_to_b, "同名但提供唯一 artist 时应绑定到对应歌手的谱面");
+            Ok(())
+        })();
+        drop(conn);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+        result
+    }
+
+    #[test]
+    fn divingfish_u3000_rebind_late_catalog_and_idempotency() -> DbResult<()> {
+        let tmp = std::env::temp_dir().join(format!("ml-df-reb-{}.db", Uuid::new_v4()));
+        let conn = open_database(&tmp)?;
+        let result = (|| -> DbResult<()> {
+            let pid = ensure_default_profile(&conn, "local", "回填回归")?;
+            upsert_lxns_catalog(&conn, &json!({
+                "data": { "songs": [
+                    { "id": 1422, "title": "\u{3000}", "artist": "x0o0x_", "version": 24500, "release_date": "2024-06-06",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 3, "level": "13", "level_value": 13.0, "version": 24500, "release_date": "2024-06-06" }
+                      ], "utage": [] } }
+                ] }
+            }))?;
+            let body = json!({
+                "nickname": "tester", "rating": 15000,
+                "records": [
+                    { "song_id": 11422, "type": "DX", "level_index": 3, "level": "13", "title": "\u{3000}", "achievements": 100.1, "dxScore": 2700 },
+                    { "song_id": 11500, "type": "DX", "level_index": 3, "level": "12+", "title": "Late Song 1500", "achievements": 99.8, "dxScore": 2600 }
+                ]
+            });
+            let r1 = sync_divingfish_scores(&conn, &pid, &body)?;
+            assert_eq!(r1["unresolved"].as_i64().unwrap(), 1, "仅 11500 暂未在曲库: {r1}");
+            let bound1422: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM score_observations o JOIN charts c ON c.id=o.chart_id JOIN song_external_ids x ON x.song_id=c.song_id
+                 WHERE x.external_id='1422' AND c.chart_type='DX' AND o.chart_id IS NOT NULL", [], |r| r.get(0))?;
+            assert_eq!(bound1422, 1, "11422 首次同步即应按偏移绑定 1422");
+
+            // 后补 LXNS 曲库 id=1500 触发 rebind 自动回填并替换占位标题
+            upsert_lxns_catalog(&conn, &json!({
+                "data": { "songs": [
+                    { "id": 1422, "title": "\u{3000}", "artist": "x0o0x_", "version": 24500, "release_date": "2024-06-06",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 3, "level": "13", "level_value": 13.0, "version": 24500, "release_date": "2024-06-06" }
+                      ], "utage": [] } },
+                    { "id": 1500, "title": "Late Song 1500", "artist": "Tester", "version": 24500, "release_date": "2024-06-06",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 3, "level": "12+", "level_value": 12.6, "version": 24500, "release_date": "2024-06-06" }
+                      ], "utage": [] } }
+                ] }
+            }))?;
+            let rem: i64 = conn.query_row("SELECT COUNT(*) FROM score_observations WHERE source_kind='divingfish' AND chart_id IS NULL", [], |r| r.get(0))?;
+            assert_eq!(rem, 0, "补导曲库后 rebind 应清零剩余未匹配");
+            let t1500: String = conn.query_row(
+                "SELECT o.song_title FROM score_observations o JOIN charts c ON c.id=o.chart_id JOIN song_external_ids x ON x.song_id=c.song_id
+                 WHERE x.external_id='1500'", [], |r| r.get(0))?;
+            assert_eq!(t1500, "Late Song 1500", "回填后占位标题应替换为正式曲名");
+            let t1422: String = conn.query_row(
+                "SELECT o.song_title FROM score_observations o JOIN charts c ON c.id=o.chart_id JOIN song_external_ids x ON x.song_id=c.song_id
+                 WHERE x.external_id='1422'", [], |r| r.get(0))?;
+            assert!(!t1422.trim().is_empty(), "全角空格标题曲应保留可读占位显示名而非空白: {t1422:?}");
+
+            let r2 = sync_divingfish_scores(&conn, &pid, &body)?;
+            assert_eq!(r2["unchanged"].as_i64().unwrap(), 2, "二次同步幂等跳过: {r2}");
+            assert_eq!(r2["new"].as_i64().unwrap(), 0);
+            assert_eq!(r2["unresolved"].as_i64().unwrap(), 0);
+            Ok(())
+        })();
+        drop(conn);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+        result
+    }
+
+    #[test]
+    fn manual_placeholder_with_goal_reimport_after_catalog_binds_official() -> DbResult<()> {
+        let tmp = std::env::temp_dir().join(format!("ml-man-orph-{}.db", Uuid::new_v4()));
+        let conn = open_database(&tmp)?;
+        let result = (|| -> DbResult<()> {
+            let pid = ensure_default_profile(&conn, "local", "占位重导")?;
+            let mk = |suffix: &str| crate::import_export::parse::ScoreInput {
+                song_title: "Orphan Check Song".into(), artist: None, chart_type: Some("DX".into()),
+                difficulty_index: Some(3), difficulty: None, achievement: Some("100.0".into()),
+                achievement_1e4: None, played_at: None, dx_score: None, fc: None, fs: None,
+                source_kind: Some("manual".into()), external_event_id: Some(suffix.to_string()), rating_reported: None,
+            };
+            // 1. 无曲库时导入两次：第二次复用同一占位 P 不报错
+            let r1 = import_records(&conn, &pid, vec![mk("a")], "manual")?;
+            assert_eq!(r1["inserted"].as_i64(), Some(1), "{r1}");
+            assert_eq!(r1["errors"].as_array().unwrap().len(), 0, "{:?}", r1);
+            let r2 = import_records(&conn, &pid, vec![mk("b")], "manual")?;
+            assert_eq!(r2["inserted"].as_i64(), Some(1), "{r2}");
+            assert_eq!(r2["errors"].as_array().unwrap().len(), 0);
+            let ph_count_before: i64 = conn.query_row("SELECT COUNT(*) FROM charts WHERE id LIKE 'chart_local_%'", [], |r| r.get(0))?;
+            assert_eq!(ph_count_before, 1, "两次手动导入只应产生 1 个占位谱面");
+
+            // 用练习目标钉住 P，随后补 LXNS 正式曲 R 触发 rebind 迁走分数但保留 P
+            let p_id: String = conn.query_row("SELECT id FROM charts WHERE id LIKE 'chart_local_%' LIMIT 1", [], |r| r.get(0))?;
+            conn.execute(
+                "INSERT INTO practice_goals(id,profile_id,chart_id,song_title,target_kind,created_at,updated_at)
+                 VALUES ('goal_ph_1',?1,?2,'Orphan Check Song','achievement',datetime('now'),datetime('now'))",
+                params![pid, p_id],
+            )?;
+            upsert_lxns_catalog(&conn, &json!({
+                "data": { "songs": [
+                    { "id": 1600, "title": "Orphan Check Song", "artist": "ArtistR", "version": 24500, "release_date": "2024-06-06",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 3, "level": "12+", "level_value": 12.7, "version": 24500, "release_date": "2024-06-06" }
+                      ], "utage": [] } }
+                ] }
+            }))?;
+
+            // 2. 再导入 3 次同名曲：必须全部绑定正式 R，0 错误，0 新增 chart_local 孤儿行
+            let songs_before: i64 = conn.query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))?;
+            for k in 0..3 {
+                let r3 = import_records(&conn, &pid, vec![mk(&format!("c{k}"))], "manual")?;
+                assert_eq!(r3["errors"].as_array().unwrap().len(), 0, "重导不应报错: {:?}", r3);
+                assert_eq!(r3["inserted"].as_i64(), Some(1), "应成功插入成绩: {r3}");
+            }
+            let songs_after: i64 = conn.query_row("SELECT COUNT(*) FROM songs", [], |r| r.get(0))?;
+            assert_eq!(songs_before, songs_after, "重导不得新增孤儿 songs 行");
+            let ph_count_after: i64 = conn.query_row("SELECT COUNT(*) FROM charts WHERE id LIKE 'chart_local_%'", [], |r| r.get(0))?;
+            assert_eq!(ph_count_after, 1, "重导不得新增孤儿占位 charts 行");
+            let official_obs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM score_observations o JOIN charts c ON c.id=o.chart_id
+                 WHERE c.origin_version IS NOT NULL AND o.song_title='Orphan Check Song'", [], |r| r.get(0))?;
+            assert_eq!(official_obs, 5, "全部 5 次导入的成绩最终都应挂在正式谱面 R 下");
             Ok(())
         })();
         drop(conn);

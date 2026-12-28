@@ -19,7 +19,7 @@ const ISSUER_ROOT: &str = "https://auth.diving-fish.com";
 pub const DIVINGFISH_CLIENT_ID: &str = "22c9bec89eb7f742a68f8f37ee4e88b7";
 const RECORDS_URL: &str = "https://www.diving-fish.com/api/maimaidxprober/player/records";
 const OAUTH_SCOPE: &str = "openid prober.records.read";
-const USER_AGENT: &str = "MaimaiLab/0.1.3-preview (+divingfish-oauth-public-client)";
+const USER_AGENT: &str = "MaimaiLab/0.1.4-preview (+divingfish-oauth-public-client)";
 
 pub struct DivingFishInner {
     pub token_path: PathBuf,
@@ -431,7 +431,19 @@ fn run_oauth(inner: &DivingFishInner) -> Result<Value, String> {
     {
         let _guard = inner.token_lock.lock().unwrap_or_else(|e| e.into_inner());
         if inner.cancel.load(Ordering::SeqCst) {
-            return Err("授权已取消，令牌未写入本地".into());
+            // 已签发 token 但用户取消：释放锁后尽力在服务端撤销，避免遗留孤儿令牌链；本地绝不落盘。
+            drop(_guard);
+            let (tok, hint) = if !tf.refresh_token.is_empty() {
+                (tf.refresh_token.as_str(), "refresh_token")
+            } else {
+                (tf.access_token.as_str(), "access_token")
+            };
+            if !tok.is_empty() {
+                let _ = client.post(&endpoints.revocation_endpoint)
+                    .form(&[("token", tok), ("token_type_hint", hint), ("client_id", DIVINGFISH_CLIENT_ID)])
+                    .send();
+            }
+            return Err("授权已取消，令牌未写入本地（已尝试在服务端撤销本次签发）".into());
         }
         save_token_file(&inner.token_path, &tf)?;
     }
@@ -627,7 +639,7 @@ pub async fn divingfish_disconnect(
 ) -> Result<Value, String> {
     // 与授权/同步共用 busy 互斥，防止“同步刷新刚完成又把新 refresh token 写回磁盘，但 UI 已显示断开”的竞态。
     if state.0.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
-        return Err("当前有水鱼授权或同步任务正在进行中，请等待完成或先点击取消授权后再断开。".into());
+        return Err("当前有水鱼授权或同步任务正在进行中，请等待完成后再断开（若是授权等待中，可先点击取消授权）。".into());
     }
     let _busy_guard = BusyGuard(&state.0.busy);
     state.0.cancel.store(true, Ordering::SeqCst);
@@ -676,6 +688,8 @@ fn perform_disconnect(inner: &DivingFishInner) -> Result<Value, String> {
                 } else {
                     note = "本地令牌已清除（无法连接授权服务器，远端撤销未完成；可在水鱼账号设置页手动撤销）".into();
                 }
+            } else {
+                note = "本地令牌已清除（本地 HTTP 组件初始化失败，远端撤销未完成；可在水鱼账号设置页手动撤销）".into();
             }
         }
     }

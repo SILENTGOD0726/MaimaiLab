@@ -2,7 +2,37 @@
 
 本项目版本号遵循预览阶段实际完成度；日期为 UTC+8。
 
-## 0.1.3-preview — 2026-12-28（当前推荐交付版）
+## 0.1.4-preview — 2026-12-28（当前推荐交付版）
+
+本版本源自 `v0.1.3-preview` 交付后的主线自查，以及对统筹组织第二轮 6 路只读审计（`task2-1`~`task2-6`）回执的逐条独立核实。**6 路一致确认 P0=0**；其中两处真实 P1（设置页版本标签漏改、手动占位谱面重导唯一键冲突及孤儿行）全部修复并配了 Rust 回归测试，若干低风险体验/边界加固一并合入。**取代 v0.1.3-preview**，0.1.3 与 0.1.2 已交付目录均保留未动。
+
+### 核实并修复的真缺陷
+
+- **手动占位谱面被练习目标保留后重导撞唯一键 + 半截孤儿行（P1，第二轮 4 号）**：
+  - 链路：未匹配手动导入创建占位 `P` → 用户对 `P` 建练习目标 → 补导曲库触发 rebind 把分数迁往正式谱面 `R`，但 `P` 因被 `practice_goals` 引用而保留 → 再次手动导入同名曲时 `find_or_create_chart` 未排除 `origin_version IS NULL` 的 `P`，看到 `[P, R]` 两个候选而新建占位，撞 `chart_mappings` 的 `UNIQUE(provider, source_chart_id)`（键 `manual:{normalized}:{type}:{diff}` 是确定性的）。
+  - 连带缺陷：`import_in_tx` 逐行捕获错误但未回滚该行已执行的写入，导致每次失败导入在提交事务中留下 +1 `songs`、+1 `charts` 孤儿行，且 `unresolved` 计数器在报错前已累加。
+  - 修复：① `find_or_create_chart` 候选查询限定 `c.origin_version IS NOT NULL` 且仅恰好 1 个候选（同名可按歌手收窄）才直接复用；② 未唯一命中时先按 `provider='manual'` 和确定性 `source_chart_id` 查已有占位映射并复用；③ 最后才新建占位。② `import_in_tx` 每行包 `SAVEPOINT ml_import_row` / `ROLLBACK TO` / `RELEASE`，计数器只在整行成功 `RELEASE` 后累加，失败行不留任何写入。
+- **设置页版本标签与请求 UA 漏改（P1，第二轮 5 号 + 主线自查）**：`src/pages/WorkPages.tsx` 设置页「版本与来源」中无 `v` 前缀的 `0.1.2-preview` 被编进了 0.1.3 三包；另有 `src-tauri/src/providers/mod.rs` 两处 LXNS `User-Agent` 仍为 `0.1.2-preview`。现引入单一常量 `src/version.ts` 的 `APP_VERSION`，`App.tsx`（侧栏与 Onboarding）和 `WorkPages.tsx` 共同引用，避免多处手抄再漂移；全工程版本号、Cargo/npm 元数据与水鱼/LXNS UA 统一为 `0.1.4-preview`。
+
+### 一致性、边界与体验加固（低风险合入）
+
+- **DX 偏移查找顺序严格同序**：`find_divingfish_chart` 的 DX 查找统一为先查 `song_id - 10000` 偏移键、再回退直等、最后唯一曲名匹配，与 rebind 同序。经对真实 LXNS 快照统计，普通非宴会曲 `id` 范围为 `8..2025`（`10001..99999` 区间 0 首、`(n, n+10000)` 双普通曲对数 0，纯宴会曲 67 个均在 `100018..161852` 且不建普通 `charts` 行），两 map 键原本就严格互斥，此处属消除代码顺序漂移的预防性统一。
+- **全角空格曲名展示可读标签**：LXNS `1422` 官方标题本身为全角空格 `U+3000`（全库唯一 `title_key` 为空的曲目），曲库列表原先显示为空白；现仅在展示 SQL 中对 `trim(s.title, ' ' || char(0x3000))=''` 的曲目显示 `未命名曲目（曲名空白 · <artist或ID>）`，不改库内原始标题与 `title_key` 匹配键。成绩列表该行保留可读占位名。
+- **占位清理保护收紧**：rebind 末尾清理占位子查询统一限定 `id LIKE 'chart_local_%'`（替代原 `NOT LIKE 'demo_%'`，避免极端情况下上游缺 `version` 导致 `origin_version IS NULL` 的正式谱面混入清理），并补充 `play_attempts` 和 `b50_items` 的 `NOT EXISTS` 保护。所有指向 `charts(id)` 的外键均为 `ON DELETE CASCADE` 或 `ON DELETE SET NULL`，SQLite `PRAGMA foreign_keys=ON` 下清理不会触发外键约束失败（该担心经 schema 核查不成立）。
+- **OAuth 细节打磨**：`run_oauth` 在换到 token 后检测用户已取消时，先释放 `token_lock` 再对刚签发的 token 做 best-effort 服务端撤销（本地绝不落盘），减少服务端孤儿令牌链；`perform_disconnect` 在本地 HTTP 客户端初始化失败时明确提示“远端撤销未完成”；`divingfish_disconnect` 的 busy 冲突报错改为准确指引（同步中提示等待完成，不再笼统让用户点同步时并不显示的“取消授权”按钮）。
+- **打包合规**：便携包加入 `LICENSE`（共 5 个文件：`MaimaiLab.exe`、`WebView2Loader.dll`、`THIRD_PARTY_NOTICES.txt`、`LICENSE`、UTF-8 BOM `使用说明.txt`）；`THIRD_PARTY_NOTICES.txt` 头部版本同步为 `0.1.4-preview`（231,746 B，UTF-8 无 BOM LF 换行、无乱码替换符）。
+
+### 测试与真号验证边界（如实记录）
+
+- **Windows**：`cargo test --lib` **16/16 通过**（新增全角空格/补曲库 rebind 与幂等测试、练习目标钉住占位后补曲库再重导 3 次全绑正式谱面且零孤儿行测试）；`npm run typecheck` 0 错误，Vitest **13/13 通过**。
+- **Linux**：`scripts/verify_core.sh` **10 单元测试 + 12 集成测试全部通过**（`db.rs` 与 Windows 构建源码一致）；`typecheck` 与 Vitest **13/13** 通过。
+- **Windows 三包**：user NSIS 与 machine NSIS 静默安装退出码 0、启动 13 秒主窗口响应正常、静默卸载后 `maimai-lab.exe` 与 `THIRD_PARTY_NOTICES.txt` 均删除；便携 ZIP 解压含 5 个正确文件、中文文件名正常，主程序 13 秒响应正常。安装包 PE `FileVersion` 均为 `0.1.4-preview`，构建产物 JS bundle 含 `0.1.4-preview` 且不含旧的 `0.1.2-preview` 设置页标签。二进制 Authenticode 均为 `NotSigned`。
+- **OAuth 真号复测说明**：水鱼 OAuth 完整真号全链路（授权 → 拉分 1,908 入库 / 38 宴会排除 / 1 未匹配 → `11422` 对齐 LXNS `1422` → 断开删除本地令牌并服务端撤销）是在 **v0.1.3 正式 release 二进制**上实测通过的。0.1.4 未再要求用户浏览器重新授权：0.1.4 的令牌交换/刷新/拉分主流程代码与 0.1.3 完全一致，仅新增“已换到 token 但用户已取消”分支的 best-effort 撤销与断开报错文案微调，上述改动已由离线单测与代码审查覆盖。
+- 第三轮次审计中部分未采纳条目（已逐条核实为非问题或已修）：① 清理 DELETE 会触发外键失败 —— 全部 FK 为 CASCADE/SET NULL，Python 内存库实测 `foreign_key_check` 无违规；② 手动/非水鱼 `external_song_id` 命名空间混淆 —— 手动导入 `INSERT INTO score_observations` 不写该列（恒 NULL），无此风险；③ canonical `PRIVACY.md` 写“不持久化 Token”或漏列 `auth.diving-fish.com`、`RATING_RULES.md` 写“AP+1 尚未验证”——经核对 canonical 原文均不存在（审计方部分参照了 MSI 旧副本或不同小节标题）。
+
+---
+
+## 0.1.3-preview — 2026-12-28（已被 v0.1.4-preview 取代，原目录保留）
 
 本版本基于 6 路并行代码审计产物，由主线逐条对照真实源码核实后落地（3 项审计报告条目经核实属于误报或 0.1.2 已修复问题，未返工；其余确认真缺陷全部修复）。**取代 v0.1.2-preview**，0.1.2 已交付目录保留不变。
 

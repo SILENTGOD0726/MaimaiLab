@@ -1,13 +1,13 @@
 # MaimaiLab 项目交接与维护说明
 
-版本：**0.1.3-preview**（2026-12-28，UTC+8）
+版本：**0.1.4-preview**（2026-12-28，UTC+8）
 
 ## 1. 当前状态速览
 
 - 技术栈：Tauri 2、Rust（`rusqlite` bundled、`reqwest` rustls + `blocking`）、React 18、TypeScript、Vite、Vitest。
 - 桌面持久化：`DbState`（`Mutex<rusqlite::Connection>`）+ SQLite；浏览器预览走 `src/services/webStore.ts`（localStorage）。
 - v0.1.2 正式接入水鱼 OAuth 并完成首轮真号实测；v0.1.3 在 6 路审计核实基础上修复了水鱼 DX `song_id` +10000 偏移匹配、断开授权并发竞态（先删本地再 revoke）、rebind 占位标题阻断回填、手动导入同名误绑、providers 字典预播种与 `THIRD_PARTY_NOTICES.txt` 随包分发，并在 0.1.3 正式 release 二进制上完成真号 OAuth 同步与断开撤销复测。
-- **所有 v0.1.0-preview 安装包与中间版 v0.1.1-preview 均废止**，对外仅分发 v0.1.3-preview（0.1.2 目录保留作历史对照，0.1.0/0.1.1 继续废止）。
+- **所有 v0.1.0-preview 安装包与中间版 v0.1.1-preview 均废止**，对外仅分发 v0.1.4-preview（0.1.3 与 0.1.2 目录保留作历史对照，0.1.0/0.1.1 继续废止）。v0.1.4 另修复了设置页版本标签漏改与手动占位谱面被练习目标保留后的重导 UNIQUE 冲突及孤儿行问题（行级 SAVEPOINT + 三段式查找）。
 
 ## 2. 不可破坏的后端不变量
 
@@ -40,7 +40,7 @@ npm test -- --run          # Vitest 13/13 通过（含 divingfishReport 2 项）
 
 Windows 桌面构建：
 
-- 构建环境需设 GNU/MSVC 对应 linker 变量；`cargo test --lib` 验证 **14/14** 单元测试通过（在 11 项基础上新增断开离线清令牌文件、DX +10000 偏移/区段/脏行处理、同名多曲防误绑 3 项）。注意 GNU 下 `cargo test` 编译依赖 `cdylib` 的全量集成测试可执行文件时会报 `export ordinal too large: 114473`，因此 Windows 用 `cargo test --lib`（链接 rlib）跑测试，`verify_core.sh` 在 Linux 跑集成测试。
+- 构建环境需设 GNU/MSVC 对应 linker 变量；`cargo test --lib` 验证 **16/16** 单元测试通过（0.1.3 为 14 项，0.1.4 新增全角空格/补曲库 rebind 幂等、练习目标钉住占位后重导防孤儿行 2 项）。注意 GNU 下 `cargo test` 编译依赖 `cdylib` 的全量集成测试可执行文件时会报 `export ordinal too large: 114473`，因此 Windows 用 `cargo test --lib`（链接 rlib）跑测试，`verify_core.sh` 在 Linux 跑集成测试。
 - release 二进制里 Wry 显式设置浏览器启动参数会覆盖 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 环境变量，因此正式包 GUI 验收使用 UIAutomation/AX（`omni_device_use`）直接驱动窗口，而不是依赖 CDP 端口（正式包实测无调试端口开放）。
 
 ## 5. 已知外部边界（后续维护需知）
@@ -54,7 +54,7 @@ Windows 桌面构建：
 ## 6. 仓库与交付物路径
 
 - 规范 Git 仓库（Linux canonical）：`/home/user/Doubao/chats/38412698351705893/MaimaiLab`
-- Windows 最终交付目录：`<Windows user directory>\Doubao\chats\2026-12-28\new-chat-19\MaimaiLab-v0.1.3-preview`
+- Windows 最终交付目录：`<Windows user directory>\Doubao\chats\2026-12-28\new-chat-19\MaimaiLab-v0.1.4-preview`
 - 旧 0.1.0 废止包目录（保留未删，仅识别）：`<Windows user directory>\Doubao\chats\2026-12-28\new-chat-15\deliverables`
 
 SHA256、canonical commit hash、包级冒烟与真实 OAuth 全链路记录见 `docs/QA_REPORT.md` 与交付目录 `SHA256SUMS.txt`、`交付说明.md`（commit hash 写在外部交付说明中，避免仓库文档自引用哈希循环）。

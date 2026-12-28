@@ -3,7 +3,7 @@
 > 离线优先、SQLite 本地数据库驱动的舞萌 DX 个人成绩分析工作台。  
 > **非官方第三方项目**，与 SEGA、舞萌 DX 官方团队、LXNS 或水鱼查分器服务无隶属、授权或合作关系；不使用官方 Logo、曲绘、音频或游戏资源。
 
-当前版本：**0.1.3-preview**（2026-12-28，Windows x64）。面向所有 Windows 用户提供可直接安装/解压使用的个人成绩工具，同时提供完整可复现源码。
+当前版本：**0.1.4-preview**（2026-12-28，Windows x64）。面向所有 Windows 用户提供可直接安装/解压使用的个人成绩工具，同时提供完整可复现源码。
 
 ## 核心能力
 
@@ -12,7 +12,7 @@
 - 曲库筛选、成绩表、B35/B15 分组、B50 Rating 模拟器（AP/AP+ 规则明确）、练习分析、训练计划、JSON 严格备份/还原与 CSV 导出。
 - 离线 Canvas 成绩卡工坊（1080×1350 PNG，支持匿名导出）。
 - **LXNS 落雪咖啡屋**：公共曲库在线刷新或本地 JSON 导入（支持 `MAIMAILAB_DB_PATH` 隔离环境导入）；个人成绩使用 `X-User-Token` 只读同步，Token 仅驻留单次请求内存、不落盘。
-- **水鱼查分器 OAuth 只读同步（v0.1.2 接入，v0.1.3 完成对齐加固并经 0.1.3 二进制真实账号全链路复测）**：
+- **水鱼查分器 OAuth 只读同步（v0.1.2 接入，v0.1.3 对齐加固并经真号全链路复测，v0.1.4 进一步收敛优先级与导入原子性）**：
   - 官方 OAuth 公开客户端（`client_id` 公开标识，无 `client_secret`），强制 PKCE S256 与 `state` 防 CSRF，回环回调固定 `http://127.0.0.1:<随机端口>/callback`（协议与路径严格比对，仅端口放宽），优先调起 Edge 复用已登录会话。
   - 只申请最小只读权限 `openid prober.records.read`；**不索取水鱼密码、Cookie、JWT 或 Import-Token**，不具备上传/修改水鱼成绩权限。
   - 访问令牌 15 分钟（900 秒）有效，过期前自动在互斥锁内刷新并**先原子落盘轮换后的新 refresh_token 再使用**（官方强制轮换机制，旧 refresh token 复用会被视为泄露吊销整链）。
@@ -22,17 +22,17 @@
 
 ## 普通用户下载与安装（Windows x64）
 
-交付目录：`MaimaiLab-v0.1.3-preview/`（含 `SHA256SUMS.txt` 与 `交付说明.md`）。
+交付目录：`MaimaiLab-v0.1.4-preview/`（含 `SHA256SUMS.txt` 与 `交付说明.md`）。
 
 | 产物文件 | 安装范围 / 方式 | SHA256 |
 | --- | --- | --- |
-| `MaimaiLab-v0.1.3-preview-windows-x64-user-setup.exe`（4,647,489 B） | 当前用户安装，通常无需管理员权限（**个人首选**） | `7b00636f3c6691d55fe6ab083fd57e6bbee9000e9b458b93383c94eb102b753a` |
-| `MaimaiLab-v0.1.3-preview-windows-x64-machine-setup.exe`（4,647,225 B） | 整机所有用户安装（`perMachine`），需要管理员权限 | `3c98c3797b80e03b6102cd168b37fbc903d84a5c1cb9901bcae1f8c196f82a49` |
-| `MaimaiLab-v0.1.3-preview-windows-x64-portable.zip`（3,266,069 B） | 免安装便携包，解压后运行 `MaimaiLab.exe`（数据仍默认写 `%LOCALAPPDATA%`） | `0b948624c43b85e943367d13bd8ddb5fb5d301a822ad6b15bf91d0e7973bbba1` |
+| `MaimaiLab-v0.1.4-preview-windows-x64-user-setup.exe`（4,648,870 B） | 当前用户安装，通常无需管理员权限（**个人首选**） | `de19614570eddd9b892a6a956135ec3c8dd08388eb96009551374b026d7d6fa7` |
+| `MaimaiLab-v0.1.4-preview-windows-x64-machine-setup.exe`（4,648,247 B） | 整机所有用户安装（`perMachine`），需要管理员权限 | `9038b86268de2052169822e798fdf586e848de7459b13ff6dc350769c03dbd8a` |
+| `MaimaiLab-v0.1.4-preview-windows-x64-portable.zip`（3,279,276 B） | 免安装便携包，解压后运行 `MaimaiLab.exe`（数据仍默认写 `%LOCALAPPDATA%`） | `ed6403d67f23abd5a1ce8f950ebf51fa4c9ebd7960fde32ad32e74b378eccfc1` |
 
-- 安装后目录包含主程序 **`maimai-lab.exe`**、`WebView2Loader.dll`、**`THIRD_PARTY_NOTICES.txt`**（第三方开源许可声明）和 `uninstall.exe`；便携包含 `MaimaiLab.exe`、`WebView2Loader.dll`、`THIRD_PARTY_NOTICES.txt`、`使用说明.txt`（本构建使用 GNU 工具链动态链接 WebView2Loader，已随包资源映射保证同目录存在，杜绝 `0xC0000135` 启动失败）。
-- **版本取代关系**：`v0.1.3-preview` 取代 `v0.1.2-preview`（0.1.2 目录保留未动仅供历史对照）；`v0.1.0-preview` 与 `v0.1.1-preview` 继续废止。
-- 源码包 `MaimaiLab-v0.1.3-preview-source.zip` 的哈希记录在交付目录 `SHA256SUMS.txt` 与 `交付说明.md`（避免包内文档引用自身压缩包哈希的循环依赖）。
+- 安装后目录包含主程序 **`maimai-lab.exe`**、`WebView2Loader.dll`、**`THIRD_PARTY_NOTICES.txt`**（第三方开源许可声明）和 `uninstall.exe`；便携包含 `MaimaiLab.exe`、`WebView2Loader.dll`、`THIRD_PARTY_NOTICES.txt`、`LICENSE`、`使用说明.txt`（共 5 个文件）（本构建使用 GNU 工具链动态链接 WebView2Loader，已随包资源映射保证同目录存在，杜绝 `0xC0000135` 启动失败）。
+- **版本取代关系**：`v0.1.4-preview` 取代 `v0.1.3-preview` 与 `v0.1.2-preview`（0.1.3、0.1.2 目录均保留未动仅供历史对照）；`v0.1.0-preview` 与 `v0.1.1-preview` 继续废止。0.1.4 修复了 0.1.3 设置页「版本与来源」误显 `0.1.2-preview` 的漏改，并修复了手动占位谱面在保留练习目标后重导可能撞 `chart_mappings` 唯一键并产生孤儿行的边界缺陷。
+- 源码包 `MaimaiLab-v0.1.4-preview-source.zip` 的哈希记录在交付目录 `SHA256SUMS.txt` 与 `交付说明.md`（避免包内文档引用自身压缩包哈希的循环依赖）。
 - **所有安装包与 EXE 均未购买商业代码签名证书（`NotSigned`）**：首次运行 Windows SmartScreen 可能提示“未知发布者”。请先核对 `SHA256SUMS.txt` 哈希一致，再自行判断是否运行；本发布不使用自签名证书冒充受信任签名。
 - **微星小飞机 / RTSS 用户注意**：部分装有 MSI Afterburner 或 RivaTuner Statistics Server（RTSS）的电脑，其全局钩子 `RTSSHooks64.dll` 注入 WebView2 会导致界面进程崩溃（异常码 `0xc000041d`）。若遇到启动闪退，请暂时退出 Afterburner/RTSS，或在 RTSS 中将本程序加入 Hook 排除列表（详见分发说明与便携包内 `使用说明.txt`）。
 - 数据库默认位置：`%LOCALAPPDATA%\net.maimailab.desktop\maimailab\maimailab.db`；水鱼令牌位于同目录 `divingfish-oauth.json`。卸载不自动删除个人数据目录。
