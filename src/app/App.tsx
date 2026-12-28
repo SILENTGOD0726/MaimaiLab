@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { APP_VERSION } from '../version'
-import { bootstrap, getBundle, isTauri } from '../services/api'
+import { bootstrap, createProfile, getBundle, isTauri, switchProfile } from '../services/api'
 import type { Bundle } from '../domain/types'
 import { Logo } from '../components/ui'
 import { B50Page, LibraryPage, OverviewPage, ScoresPage } from '../pages/CorePages'
@@ -76,6 +76,7 @@ export default function App() {
   const [needsOnboarding, setNeedsOnboarding] = useState(false)
   const [route, setRoute] = useState<Route>(routeFromHash())
   const [toasts, setToasts] = useState<Toast[]>([])
+  const [profileBusy, setProfileBusy] = useState(false)
 
   const notify = useCallback((message: string, tone: Toast['tone'] = 'info') => {
     const id = Date.now() + Math.random()
@@ -108,6 +109,31 @@ export default function App() {
 
   const props = { bundle, onBundle: setBundle, notify }
 
+  async function onSwitchProfile(nextId: string) {
+    if (!nextId || nextId === (bundle?.activeProfileId ?? bundle?.profile?.id) || profileBusy) return
+    setProfileBusy(true)
+    try {
+      const next = await switchProfile(nextId)
+      setBundle(next)
+      notify(`已切换到档案：${next.profile?.displayName ?? nextId}`, 'success')
+    } catch (e) { notify(String(e), 'error') }
+    finally { setProfileBusy(false) }
+  }
+
+  async function onCreateProfile() {
+    if (profileBusy) return
+    const name = window.prompt('新档案昵称（成绩、B50 分组、训练计划相互独立）', '')
+    if (name === null) return
+    if (!name.trim()) { notify('档案昵称不能为空', 'error'); return }
+    setProfileBusy(true)
+    try {
+      const next = await createProfile(name.trim(), 'CN')
+      setBundle(next)
+      notify(`已创建并切换到档案：${next.profile?.displayName}`, 'success')
+    } catch (e) { notify(String(e), 'error') }
+    finally { setProfileBusy(false) }
+  }
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -134,11 +160,25 @@ export default function App() {
         <header className="topbar">
           <h1>{NAV.find((n) => n.id === route)?.label}</h1>
           <div className="spacer" />
-          <span className="pill">{bundle.profile?.demo ? '演示数据' : bundle.profile?.displayName}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <select
+              className="input"
+              aria-label="当前档案"
+              style={{ width: 'auto', minWidth: 120, maxWidth: 210, padding: '5px 10px', fontSize: 12 }}
+              value={bundle.activeProfileId ?? bundle.profile?.id ?? ''}
+              disabled={profileBusy}
+              onChange={(e) => void onSwitchProfile(e.target.value)}
+            >
+              {(bundle.profiles?.length ? bundle.profiles : (bundle.profile ? [bundle.profile] : [])).map((p) => (
+                <option key={p.id} value={p.id}>{p.demo ? `${p.displayName}（演示）` : p.displayName}</option>
+              ))}
+            </select>
+            <button className="btn small" disabled={profileBusy} title="新建独立的本地档案" onClick={() => void onCreateProfile()}>新建档案</button>
+          </div>
           <span className="pill cyan">Rating {bundle.b50.total || '—'}</span>
           <span className="pill warn">{bundle.settings?.gameVersion ? `版本 ${bundle.settings.gameVersion}` : `版本 ${bundle.settings?.gameVersionId ?? 26000}`}</span>
         </header>
-        <div className="content">
+        <div className="content" key={bundle.activeProfileId ?? bundle.profile?.id}>
           {route === 'overview' && <OverviewPage {...props} />}
           {route === 'library' && <LibraryPage {...props} />}
           {route === 'scores' && <ScoresPage {...props} />}

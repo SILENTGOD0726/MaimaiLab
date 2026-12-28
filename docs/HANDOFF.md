@@ -1,60 +1,210 @@
-# MaimaiLab 项目交接与维护说明
+# 交接说明 · MaimaiLab v0.2.0-preview
 
-版本：**0.1.4-preview**（2026-12-28，UTC+8）
+更新时间：2026-12-28
 
-## 1. 当前状态速览
+## 1. 当前目标与完成度
 
-- 技术栈：Tauri 2、Rust（`rusqlite` bundled、`reqwest` rustls + `blocking`）、React 18、TypeScript、Vite、Vitest。
-- 桌面持久化：`DbState`（`Mutex<rusqlite::Connection>`）+ SQLite；浏览器预览走 `src/services/webStore.ts`（localStorage）。
-- v0.1.2 正式接入水鱼 OAuth 并完成首轮真号实测；v0.1.3 在 6 路审计核实基础上修复了水鱼 DX `song_id` +10000 偏移匹配、断开授权并发竞态（先删本地再 revoke）、rebind 占位标题阻断回填、手动导入同名误绑、providers 字典预播种与 `THIRD_PARTY_NOTICES.txt` 随包分发，并在 0.1.3 正式 release 二进制上完成真号 OAuth 同步与断开撤销复测。
-- **所有 v0.1.0-preview 安装包与中间版 v0.1.1-preview 均废止**，对外仅分发 v0.1.4-preview（0.1.3 与 0.1.2 目录保留作历史对照，0.1.0/0.1.1 继续废止）。v0.1.4 另修复了设置页版本标签漏改与手动占位谱面被练习目标保留后的重导 UNIQUE 冲突及孤儿行问题（行级 SAVEPOINT + 三段式查找）。
+本仓库是按上传的产品需求文档实现的 **Tauri 2 + Rust + React/TypeScript + SQLite 离线优先桌面应用预览版**，不是静态 HTML 原型。
 
-## 2. 不可破坏的后端不变量
+当前已经有：
 
-1. **迁移绝不无条件重放**：新增表/列必须新建 `0003_*.sql` 并递增 `migrate()` 版本清单，禁止改 `0001_init.sql` 期望旧库重跑；升级前 `VACUUM INTO` 备份失败必须中止。
-2. **真实 schema 先查 SQL**：`charts.availability` 枚举 `available, locked, disabled, unreleased, utage`；`current_rev` 在 `charts`；`score_observations` 只有 `rating_reported`（无 `rating_source` 列），`achievement_1e4` 上限 `1010000`，`source_kind` 限定 8 枚举值；UTAGE 不建 `charts` 行。
-3. **前端 JSON 统一 camelCase**：手工 `json!` 或 `#[serde(rename_all="camelCase")]` 必须与 `src/domain/types.ts` 对齐。
-4. **每档案分组隔离**：自动分组只改 `manual_override=0` 的 `profile_chart_groups`，人工覆盖传 `manual_override=1`，恢复自动传 `"auto"`；UI 读 `pcg` 分组而非遗留 `charts.b50_group`。
-5. **导入与还原语义不同**：普通导入允许部分提交但 `errors` 必须如实返回；备份还原任何一行错误整体回滚。
-6. **两类 Token 策略严格区分**：
-   - LXNS `X-User-Token`：**零持久化**，只进单次请求函数内存。
-   - 水鱼 OAuth 令牌：只存 `db_path` 同目录 `divingfish-oauth.json`（独立文件原子写），**绝不写 SQLite、settings、备份 JSON、导出文件或传给前端**。刷新必须在 `token_lock` 内重读磁盘并**先落盘轮换后的新 refresh_token 再请求业务**——违反此顺序极易因水鱼强制轮换 + 并发刷新导致整条令牌链被服务端判泄露吊销。
-7. **水鱼宴会场预过滤**：不得删掉 `is_divingfish_utage` 前置判断（`level` 带 `?` / `song_id >= 100000` / LXNS 纯宴会条目），否则 200% 宴会达成率会污染 `errors` 与未匹配计数。
-8. **水鱼 DX ID 偏移与 rebind 一致性**：水鱼 DX `song_id` 为 LXNS 基础 ID + 10000，匹配与 `rebind_unmatched_scores_tx` 必须走 `df_dx_offset_map`（带曲名兼容校验，占位标题视为无标题）→ `direct_map` → 唯一标题匹配的优先级；断开授权必须先删本地文件再做远端 revoke 且全程持有 `token_lock`/`busy` 互斥。
+- 可运行的 React 前端和浏览器 localStorage 预览适配。
+- Tauri command、Rust SQLite migration、演示数据、导入去重、目标和设置持久化。
+- B35/B15、Rating 模拟、曲库/成绩/计划/分析/导入/成绩卡/设置等主要页面。
+- 前端测试、Rust 核心测试脚本、CI 配置、导入模板、测试样本和 QA 截图。
+- Windows release 主程序、NSIS 安装包、安装包 SHA256 和本机安装/启动/卸载冒烟记录。
+- README、产品、架构、数据源、评分规则、隐私、UI、QA 文档。
 
-## 3. 前端服务层与双实现
+Windows 已产出当前用户安装包、整机安装包和免安装 ZIP，并在 MSI 实机完成启动、静默安装/卸载冒烟；但**未做商业代码签名**，不能声称已通过 SmartScreen 信誉、所有 Windows 版本或自动更新验收。详见 [`QA_REPORT.md`](QA_REPORT.md) 与 [`WINDOWS_DISTRIBUTION.md`](WINDOWS_DISTRIBUTION.md)。
 
-- `src/services/api.ts` 是 UI 唯一入口。水鱼相关 5 个接口在浏览器 `webStore.ts` 分支明确返回“仅桌面端支持”提示（不伪造授权），桌面分支调 Tauri 命令。水鱼文案格式化在 `src/services/divingfishReport.ts`（有 Vitest 覆盖）。
-- `webStore.refreshWebDerived` 负责非人工分组、UTAGE `excluded`、B50 与 ruleset 重算。
-- 前端即时模拟 `src/domain/rating.ts` 与后端 `src-tauri/src/domain/rating.rs` 公式必须同步修改并跑两边测试（AP/AP+ 规则注释见 `docs/RATING_RULES.md`）。
+## 2. 目录地图
 
-## 4. 测试命令与实测通过情况
-
-Linux 核心（无 GTK 可跑）：
-
-```bash
-npm run typecheck          # 通过（0 error）
-npm test -- --run          # Vitest 13/13 通过（含 divingfishReport 2 项）
-./scripts/verify_core.sh   # 8 项单测 + 12 项 SQLite 集成测试全部通过
+```text
+MaimaiLab/
+├─ package.json / package-lock.json
+├─ vite.config.ts / tsconfig.json
+├─ index.html
+├─ public/templates/              CSV/JSON 模板
+├─ src/
+│  ├─ main.tsx
+│  ├─ styles.css                  深色/浅色主题与响应式布局
+│  ├─ app/App.tsx                 路由、首启、Toast、主题挂载
+│  ├─ components/ui.tsx           通用组件和手写 SVG 图表
+│  ├─ domain/
+│  │  ├─ types.ts
+│  │  ├─ rating.ts                前端评分/B50/模拟
+│  │  └─ rating.test.ts
+│  ├─ services/
+│  │  ├─ api.ts                   Tauri invoke / webStore 双适配
+│  │  ├─ csv.ts
+│  │  └─ webStore.ts              浏览器预览 localStorage
+│  └─ pages/
+│     ├─ CorePages.tsx            总览/曲库/成绩/B50
+│     └─ WorkPages.tsx            分析/计划/导入/成绩卡/设置
+├─ src-tauri/
+│  ├─ Cargo.toml / Cargo.lock
+│  ├─ tauri.conf.json
+│  ├─ capabilities/default.json
+│  ├─ migrations/0001_init.sql
+│  ├─ icons/
+│  └─ src/
+│     ├─ main.rs / lib.rs         Tauri 启动、command 注册
+│     ├─ commands.rs              IPC 命令层
+│     ├─ db.rs                    SQLite、演示种子、导入事务、查询聚合
+│     ├─ domain/rating.rs         Rust 评分/B50/模拟
+│     ├─ import_export/parse.rs   CSV/JSON 字段与达成率解析
+│     ├─ providers/mod.rs         LXNS HTTP 客户端
+│     └─ auth/mod.rs              Token 内存策略说明
+├─ tests/fixtures/
+├─ scripts/
+│  ├─ generate_icons.py
+│  └─ verify_core.sh              无 GTK 时验证 Rust 核心和 SQLite
+├─ docs/
+│  ├─ PRODUCT.md
+│  ├─ ARCHITECTURE.md
+│  ├─ DATA_SOURCES.md
+│  ├─ RATING_RULES.md
+│  ├─ PRIVACY.md
+│  ├─ UI_GUIDE.md
+│  ├─ QA_REPORT.md
+│  ├─ WINDOWS_DISTRIBUTION.md
+│  ├─ HANDOFF.md
+│  └─ screenshots/
+└─ .github/workflows/ci.yml
 ```
 
-Windows 桌面构建：
+## 3. 本地运行
 
-- 构建环境需设 GNU/MSVC 对应 linker 变量；`cargo test --lib` 验证 **16/16** 单元测试通过（0.1.3 为 14 项，0.1.4 新增全角空格/补曲库 rebind 幂等、练习目标钉住占位后重导防孤儿行 2 项）。注意 GNU 下 `cargo test` 编译依赖 `cdylib` 的全量集成测试可执行文件时会报 `export ordinal too large: 114473`，因此 Windows 用 `cargo test --lib`（链接 rlib）跑测试，`verify_core.sh` 在 Linux 跑集成测试。
-- release 二进制里 Wry 显式设置浏览器启动参数会覆盖 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` 环境变量，因此正式包 GUI 验收使用 UIAutomation/AX（`omni_device_use`）直接驱动窗口，而不是依赖 CDP 端口（正式包实测无调试端口开放）。
+### 浏览器 UI
 
-## 5. 已知外部边界（后续维护需知）
+```bash
+npm ci
+npm run dev
+```
 
-1. 无 OV/EV 代码签名，`Get-AuthenticodeSignature` 为 `NotSigned`，SmartScreen 提示属预期外部限制；消除需商业证书采购成本。
-2. LXNS 个人同步无真实 Token 活测；公共曲库在线刷新在构建机 Node/curl 下曾遇 `maimai.lxns.net` TLS 失败（水鱼域名 reqwest 正常），用户网络若遇此情况可下载 LXNS 曲库 JSON 本地导入（已实测支持）。
-3. 水鱼 `divingfish-oauth.json` 未做 DPAPI 加密；30 天 refresh token 到期后需用户重新点一次授权（无后台自动续期，仅点击同步时刷新）；水鱼配额、成绩掩码、用户协议同意状态均受官方控制。
-4. 水鱼 `title` 字段部分存在（可能为 U+3000 空白）且缺可靠游玩时间：0.1.3 真号实测未匹配已从 3 降至 **1**（仅剩 `song_id=11639` / 基础 ID `1639` / `Burn My Soul`，不在当前 LXNS 快照中；`11422` 已自动匹配到 LXNS `1422`），未匹配行不影响 B50，补入对应 LXNS 曲库后自动回填。另记录若干留待后续版本的小项（跨源 CSV 与水鱼观察行并存但 B50 不受影响、`latestSync` 未按档案过滤、备份还原后重匹配等，详见 CHANGELOG 0.1.3 节）。
-5. 多 profile UI 切换器、`rating_snapshots` 历史总 Rating 自动写入、OCR 截图识别、自动更新仍未实现；RTSS `RTSSHooks64.dll` 外部注入冲突需用户侧规避（已写进所有使用说明）。
+浏览器模式使用 localStorage，界面会显示“浏览器预览 · localStorage”。该模式适合 UI 开发，不代表桌面 SQLite 验收。
 
-## 6. 仓库与交付物路径
+### Tauri 开发
 
-- 规范 Git 仓库（Linux canonical）：`/home/user/Doubao/chats/38412698351705893/MaimaiLab`
-- Windows 最终交付目录：`<Windows user directory>\Doubao\chats\2026-12-28\new-chat-19\MaimaiLab-v0.1.4-preview`
-- 旧 0.1.0 废止包目录（保留未删，仅识别）：`<Windows user directory>\Doubao\chats\2026-12-28\new-chat-15\deliverables`
+Windows 需 Node 20+、Rust MSVC、Visual Studio C++ Build Tools、WebView2：
 
-SHA256、canonical commit hash、包级冒烟与真实 OAuth 全链路记录见 `docs/QA_REPORT.md` 与交付目录 `SHA256SUMS.txt`、`交付说明.md`（commit hash 写在外部交付说明中，避免仓库文档自引用哈希循环）。
+```powershell
+npm ci
+npm run tauri dev
+```
+
+### Windows 打包
+
+推荐使用最新 MSVC Build Tools + Windows SDK，或完整的现代 MSYS2 MinGW-w64 工具链：
+
+```powershell
+npm ci
+npm run tauri build
+```
+
+NSIS 产物位于：
+
+```text
+src-tauri\target\release\bundle\nsis\MaimaiLab_0.2.0-preview_x64-setup.exe
+```
+
+分发增强版包含：
+
+- 当前用户安装包 SHA256：`a4ca71a0a1918177624e06de112a08c1c198a27787fc76ddc995a6c7d101fc99`
+- 整机安装包 SHA256：`d20a1141be028ba34d341427ac2da0aebe8aae0f027b36d41cac6fb3a5175ad9`
+- 免安装 ZIP SHA256：`9796e5b8577462ae6d74b59f144fc19685ba683dcd357877e40ec38d0fe43dbb`
+
+整机版通过 `--config` 覆盖 `installMode=perMachine`；安装器含中英文语言选择、许可页和 WebView2 引导。完整说明见 [`WINDOWS_DISTRIBUTION.md`](WINDOWS_DISTRIBUTION.md)。
+
+打包机旧 MinGW/Binutils 与 Tauri 自动下载 NSIS 的网络问题、文件 SHA1 和处理方式见 QA 报告。不要把临时 API-set 导入库补丁误认为应用运行时依赖；正常升级工具链后应优先使用标准环境。
+
+## 4. 测试入口
+
+```bash
+npm run typecheck
+npm test
+npm run build
+./scripts/verify_core.sh
+```
+
+完整 Rust/Tauri 测试：
+
+```bash
+cd src-tauri
+cargo fmt --check
+cargo test
+```
+
+当前云主机完整 `cargo test` 会因缺少 `gdk-3.0.pc` 失败；`verify_core.sh` 只挂载可移植 Rust 模块并使用 bundled SQLite，因此可验证领域和数据库逻辑，但不编译 Tauri command 层的 GUI 依赖。
+
+## 5. 下一阶段建议切入顺序
+
+1. **Windows 分发加固**
+   - 已完成当前用户安装包、整机安装包、免安装 ZIP，以及一台 Windows 实机的启动、静默安装/卸载冒烟。
+   - 后续若公开分发，应配置 OV/EV 代码签名、验证 SmartScreen、补充自动更新签名与多 Windows 版本测试；当前安装包为未签名预览产物。
+   - 为 `commands.rs` 增加可在 Windows/Linux 编译的 command 层测试，避免 `get_bundle` 这类 `DbError`/`String` 转换错误再次只在完整 Tauri 构建中暴露。
+
+2. **Tauri 命令层补测与评分统一**
+   - `simulate_target` 已在 Rust 领域层实现并有测试，但尚未暴露为 command；当前 UI 模拟器调用 TypeScript 版本。
+   - 增加 `simulate_target` command，让桌面端计算统一走 Rust，前端只做展示。
+
+3. **真实导入联调**
+   - 用用户授权导出的 CSV/JSON 样本核对表头、日期、难度、定数、FC/FS、重复哈希。
+   - 未知谱面进入待映射队列，不要静默创建错误谱面。
+
+4. **LXNS 个人同步**
+   - 接入内存 Token 输入和 `sync_lxns_scores`；处理 401/403/429。
+   - 不把 Token 写入 SQLite、设置表、日志、导出文件或错误上报。
+   - 后续再实现 Windows Credential Manager/DPAPI。
+
+5. **历史 Rating 快照**
+   - 同步成功后写 `rating_snapshots` 和 `b50_items`；总览曲线切换为真实总 Rating 历史。
+   - 当前“近期单曲 Rating 观测”文案必须保留，避免把 B50 替换误画成历史进步。
+
+6. **别名和谱面映射**
+   - 公共别名接口已探测：`/maimai/alias/list`。
+   - 将别名落入 `song_aliases`，曲库搜索和导入匹配使用别名表。
+
+7. **大数据量性能**
+   - 成绩表和 B50 列表改分页/虚拟滚动；为游玩时间、谱面 ID、达成率、Rating 增加符合查询模式的索引。
+   - 用 1 万、5 万、10 万条合成数据测导入事务和查询耗时。
+
+8. **水鱼 OAuth/PKCE 与 OCR**
+   - 水鱼旧 Developer Token 端点按需求资料计划停止；不要新增旧 Token 集成。
+   - OCR 需保留原图、识别置信度、人工校正和证据记录，不能把识别结果当作用户确认成绩。
+
+## 6. 关键设计约束
+
+- 达成率使用 `achievement_bp` 整数（`100.5000% = 1_005_000`），定数使用 `constant_x10`（`14.7 = 147`）。
+- B35/B15 分组未知时不进入正式总分；SD/DX 是谱面类型，不是新旧组依据。
+- 同一 chart 只保留最佳成绩用于 B50；原始成绩观察不物理删除。
+- 演示数据必须与真实档案隔离，清空演示不能删除用户真实数据。
+- 未授权私有接口不能伪造成功响应；未实现的 OAuth、OCR、安装包签名必须在 UI/文档中标记为未完成。
+- 不使用官方 Logo、曲绘、音频或游戏资源；当前图标为脚本生成的原创几何图形。
+
+## 7. 数据与隐私
+
+Windows 正式数据库预期位于：
+
+```text
+%LOCALAPPDATA%\net.maimailab.desktop\maimailab\maimailab.db
+```
+
+导出 JSON/CSV 前应执行匿名化，移除昵称、好友码、本地绝对路径、Token 和同步凭据。详见 `docs/PRIVACY.md`。
+
+## 8. Git 交接
+
+建议提交前排除：
+
+```text
+node_modules/
+dist/
+src-tauri/target/
+*.db
+*.sqlite
+.env
+导出文件
+临时截图/日志
+```
+
+当前 `.gitignore` 已覆盖主要构建产物和本地数据库。`docs/screenshots/` 是有意保留的 QA 合成界面截图。

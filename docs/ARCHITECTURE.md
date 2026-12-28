@@ -1,55 +1,71 @@
 # 架构说明
 
-更新日期：**2026-12-28**（v0.1.4-preview）
-
 ## 1. 分层
 
 ```text
 React UI (src/pages, src/components)
-        ↓ invoke（camelCase 参数） / 浏览器预览切换
-src/services/api.ts（桌面 invoke / webStore 适配；divingfishReport.ts 格式化水鱼报告）
+        ↓ invoke / service API
+Tauri Commands (src-tauri/src/commands.rs)
         ↓
-Tauri Commands (commands.rs + lib.rs 注册的 divingfish.rs 五个命令)
+导入解析 / Provider 响应校验 / Rating 领域层
         ↓
-db.rs（版本化迁移、事务、备份、分组、LXNS 与 Diving-Fish 同步状态机）
-        ├── domain/rating.rs（评分、最佳谱面去重、B50）
-        ├── import_export/parse.rs（字段别名与规范化）
-        ├── providers/mod.rs（LXNS HTTP 客户端，reqwest rustls）
-        └── divingfish.rs（OAuth 发现/PKCE/回环回调/令牌互斥轮换/revoke/拉分 HTTP）
+SQLite 事务与迁移 (src-tauri/src/db.rs, migrations/)
 ```
 
-浏览器预览由 `src/services/webStore.ts` 承担本地操作（localStorage），浏览器模式禁止在线个人 Token 与水鱼 OAuth 请求（水鱼卡片在浏览器预览中明确提示桌面端专属），避免 CORS、凭据暴露和“假装同步成功”。
+浏览器预览模式下，`src/services/api.ts` 将同一组操作切换到 `webStore.ts`。该模式用于 UI 开发和无 Rust 环境演示，不替代 Tauri/SQLite 桌面验收。
 
-## 2. 数据库与迁移
+## 2. 模块边界
 
-- 默认路径：`%LOCALAPPDATA%\net.maimailab.desktop\maimailab\maimailab.db`，环境变量 `MAIMAILAB_DB_PATH` 可覆盖。
-- 连接 PRAGMA：`foreign_keys=ON`、`journal_mode=WAL`、`busy_timeout=5000`；`schema_migrations(version, name, applied_at)` 记录已执行迁移。
-- 迁移流程：`open_database` 只执行未记录的版本（`0001`、`0002`）；已有 `profiles` 表但缺 v2 时先用 `VACUUM INTO` 写出 `maimailab-pre-0002-backup-<ts>.db` 一致性快照，失败即中止不执行 DDL；随后单事务执行 DDL + 写 `schema_migrations`；最后 `recompute_all_groups` 对齐非人工分组。二次冷启动不再重放建表 SQL。
-- 核心约束：
-  - `score_observations.source_kind` 枚举：`manual, csv, json, lxns, divingfish, screenshot, migration, demo`（v1 建表时已含 `divingfish`）。
-  - `achievement_1e4` 范围 `0..=1010000`；`chart_type` 为 `SD/DX`（UTAGE 不建 `charts` 行）。因此超过 101% 的宴会双人成绩必须**在入库前拦截排除**，不能硬塞进 `score_observations`。
-  - `profile_chart_groups` 每档案分组（`manual_override=0` 自动、`=1` 人工覆盖）；`practice_goals` / `practice_events` CHECK 枚举见 `0001_init.sql`。
+- `domain/rating.rs`：精确小数解析、系数、单曲 Rating、B50 去重/分组/截断、模拟。
+- `import_export/parse.rs`：导入字段规范化、难度/类型转换、CSV 公式注入转义。
+- `providers/mod.rs`：LXNS HTTP 客户端、限流友好的手动请求、响应包装兼容。
+- `db.rs`：迁移、演示数据、参数化 SQL、事务导入、查询 DTO、同步记录。
+- `commands.rs`：Tauri 命令和状态锁；不把 SQL 暴露给前端。
+- `src/domain/rating.ts`：浏览器预览和即时 UI 模拟使用的同构规则；Rust 是桌面持久化计算的主要实现，后续应通过 Tauri 命令收敛模拟器入口。
 
-## 3. 幂等、同步状态机与水鱼同步事务
+## 3. 数据库
 
-- **普通 CSV/JSON 导入**：逐行反序列化 `ScoreInput`（兼容 snake/camel alias），错误行收集进 `report.errors`，合法行单事务写入并按 `UNIQUE(profile_id, source_hash)` + 内容指纹去重。
-- **备份还原**：`schemaVersion=2` 严格预检，`unchecked_transaction` 内任一行报错直接 drop 事务回滚，零错误才恢复 goals/settings/profile。
-- **LXNS 同步**：先事务外写 `sync_runs='running'`；随后拉取结果导入、`utageExcluded` 计数与状态更新在同一事务完成，失败标 `failed` 不留永久 `running`。
-- **水鱼 OAuth 同步**：
-  - `sync_divingfish_scores` 接收水鱼 `/player/records` 原始响应（`{"records": [...], "rating": ...}`）。因内容哈希覆盖 profile、谱面外部 ID、类型、难度、达成率、FC/FS、DX 分与来源 Rating（**不含 `observed_at`**），重复同步相同成绩 `unchanged` 跳过、成绩提升则产生新观察记录并由 `select_b50` 按谱面取最佳。
-  - 事务开头清理过期超时的 `running` 记录；先对每条记录做谱面类型归一化与 `is_divingfish_utage` 宴会场排除，再做达成率/难度校验，按 `external_song_id`（水鱼 `song_id`）经 `find_lxns_chart`（`song_external_ids` + `chart_type` + `difficulty_index`）及曲名兜底匹配谱面并反查 `songs.title`；最后重算非人工分组并写 `sync_runs` 最终状态（全成功 `success`、部分行错误或字段异常 `partial`、整体数据库错误回滚业务写后单独标 `failed`），完成后调用 `rebind_unmatched_scores_tx` 尝试回填历史未匹配行。
-  - 同步 `sync_runs.account_id` 当前水鱼写入路径未额外关联第三方账号字段（保持 `null`，按 `profile_id` 隔离档案数据）。
+数据库位于：
 
-## 4. 水鱼 OAuth 与令牌并发安全（divingfish.rs）
+```text
+Windows: %LOCALAPPDATA%\net.maimailab.desktop\maimailab\maimailab.db
+```
 
-- `DivingFishState`（`Arc` 共享）：`busy: AtomicBool` 防止并发发起授权/同步/断开互踩；`cancel: AtomicBool` 配合「取消授权」中断回环等待；`token_lock: Mutex<()>` 串行化所有读写令牌文件与刷新临界区。
-- 回环监听：绑定 `127.0.0.1:0` 由系统分配空闲端口，校验请求方法与路径 `/callback`、精确比对 `state`；非匹配 `state` 的请求（如端口扫描或跨站伪造）拒绝且不结束正常等待；`/favicon.ico` 单独 404 处理避免干扰；处理 `error` 参数或正常 `code` 参数后回 HTML 提示页。
-- 刷新原子性：过期前 60 秒判定需刷新，持 `token_lock` 后**重读磁盘最新令牌**（防多步操作间已刷新），POST `grant_type=refresh_token` 成功后先序列化写 `divingfish-oauth.json.tmp` 再 rename 替换正式文件，最后返回 `access_token`；若响应意外漏带新 `refresh_token` 则沿用旧值兜底。业务拉分 401 时重读文件若有更新 access token 则重试一次。
-- 状态与前端边界：`divingfish_oauth_status` 只返回元数据；`divingfish_connect_and_sync` 内部串起 OAuth + `fetch_records` + `db::sync_divingfish_scores`；`divingfish_disconnect` 请求撤销并删除本地文件（远端撤销失败不静默伪装成功，如实返回撤销状态字段）。
+实际 Tauri identifier 为 `net.maimailab.desktop`。连接启用：
 
-## 5. 安全与文件保存
+- `foreign_keys=ON`
+- `journal_mode=WAL`
+- `busy_timeout=5000`
+- `schema_migrations` 版本记录
 
-- Tauri capabilities 保持 `core:default`，文件导出对话框在后端 Rust 调用 `tauri-plugin-dialog`（`spawn_blocking` 不阻塞主线程），成功返回含 `"mode": "native"`，取消返回 `{"saved": false}`。
-- 生产 CSP：`default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost https://maimai.lxns.net`。其中 `ipc: http://ipc.localhost` 是 Windows WebView2 下 Tauri IPC 必需项；水鱼外部 HTTP 请求全部由 Rust `reqwest` 发出，前端不直接 `fetch` 外部域，因此 CSP 不需要也不应额外放开 `diving-fish.com`。
-- 打包资源：`tauri.conf.json` `bundle.resources` 为 `{"resources/WebView2Loader.dll": "WebView2Loader.dll"}`，保证 NSIS 安装根目录含 `WebView2Loader.dll`。
-- SQL 全部参数绑定；React 默认转义，不使用 `dangerouslySetInnerHTML`。
+核心表包括：`profiles`、`provider_accounts`、`catalog_snapshots`、`songs`、`song_external_ids`、`charts`、`chart_revisions`、`aliases`、`chart_mappings`、`score_observations`、`play_attempts`、`judgments`、`sync_runs`、`rating_snapshots`、`b50_items`、`practice_goals`、`practice_events`、`evidence_files`、`app_settings`。
+
+达成率统一使用 `achievement_1e4 INTEGER`：
+
+```text
+100.5000% -> 1,005,000
+101.0000% -> 1,010,000
+```
+
+## 4. 幂等与事务
+
+- 导入记录使用 profile、曲名、类型、难度、达成率、时间、DX 分、FC 和外部事件生成 SHA-256 `source_hash`，并在 profile 内唯一。
+- 单文件导入在一个事务中提交；行级错误被收集，合法行仍可提交。后续可改为“全部成功或全部回滚”的严格模式选项。
+- LXNS 同步先请求网络，成功后再开启数据库事务；网络失败不清理旧成绩。
+- 曲库谱面定数和物量保存在 `chart_revisions`，避免版本更新覆盖历史。
+
+## 5. 安全
+
+- Tauri capabilities 仅启用 `core:default`。
+- CSP 限制脚本源为 `self`，网络连接仅允许 LXNS 与水鱼 API 域名。
+- SQL 全部使用参数绑定；前端转义由 React 默认完成，不使用 `dangerouslySetInnerHTML`。
+- 文件读取仅来自用户主动选择；导出由浏览器/WebView 下载或后续系统保存对话框完成。
+- 不请求任意 URL、不执行 shell、不读取任意路径。
+
+## 6. 后续架构任务
+
+1. 将 B50 模拟和推荐排序完全改为 Rust 命令，减少 TS/Rust 双实现漂移。
+2. 增加 alias 同步、Diving-Fish provider 和 OAuth/PKCE 回调服务。
+3. 增加 `rating_snapshots` 定时/手动快照写入，形成真实历史曲线。
+4. 引入虚拟列表和 SQL 分页，在 5000 谱面/10000 成绩规模下实测 <200ms。
+5. 增加 Windows DPAPI/Credential Manager 存储 Token。

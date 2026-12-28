@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core'
 import type { BackupDocument, Bundle, Goal, ImportReport, Settings } from '../domain/types'
+import type { AttemptRecordInput } from '../features/evidence/attemptEvidenceTypes'
 import { downloadText } from '../domain/rating'
 import * as web from './webStore'
 
@@ -11,6 +12,7 @@ export interface MutationResult {
 }
 
 export interface LxnsCatalogReport {
+  via?: string
   songs: number
   charts: number
   reboundScores?: number
@@ -130,9 +132,127 @@ export async function importCatalogData(catalog: unknown): Promise<{ bundle: Bun
   return { bundle: result.bundle, report: result.report as unknown as LxnsCatalogReport }
 }
 
-export async function refreshLxnsCatalog(): Promise<{ bundle: Bundle; report?: LxnsCatalogReport }> {
-  if (isTauri) return invoke('refresh_lxns_catalog')
-  throw new Error('在线公共曲库刷新请在 Tauri 桌面端使用；浏览器预览可在导入页选择本地 LXNS 曲库 JSON。')
+const LXNS_CATALOG_URL = 'https://maimai.lxns.net/api/v0/maimai/song/list?notes=true'
+const LXNS_ALIAS_URL = 'https://maimai.lxns.net/api/v0/maimai/alias/list'
+
+export interface AliasImportResult {
+  inserted: number
+  skipped?: number
+  duplicates?: number
+  via?: string
+  bundle: Bundle
+}
+
+export interface JudgmentSummaryRow {
+  noteType: string
+  count: number
+  criticalPerfect?: number | null
+  perfect?: number | null
+  great?: number | null
+  good?: number | null
+  miss?: number | null
+  fast?: number | null
+  late?: number | null
+}
+
+export interface JudgmentSummary {
+  totalAttempts: number
+  noteTypes: JudgmentSummaryRow[]
+}
+
+async function browserFetchJson(url: string, label: string): Promise<unknown> {
+  const resp = await fetch(url, { headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(25000) })
+  if (!resp.ok) throw new Error(`${label}返回 HTTP ${resp.status}`)
+  return resp.json()
+}
+
+export async function refreshLxnsCatalog(): Promise<{ bundle: Bundle; report?: LxnsCatalogReport; via?: string }> {
+  if (isTauri) {
+    try {
+      const res = await invoke<{ bundle: Bundle; report?: LxnsCatalogReport }>('refresh_lxns_catalog')
+      return { ...res, via: 'native-http', report: res.report ? { ...res.report, via: 'native-http' } : undefined }
+    } catch (e) {
+      const nativeErr = String(e)
+      // Respect user's allowRemoteCatalog setting before attempting browser fallback.
+      try {
+        const cur = await getBundle()
+        if (cur.settings?.allowRemoteCatalog === false) throw new Error(nativeErr)
+      } catch (guardErr) {
+        throw new Error(String(guardErr).replace(/^Error:\s*/, ''))
+      }
+      try {
+        const json = await browserFetchJson(LXNS_CATALOG_URL, '内置浏览器请求公共曲库')
+        const rep = await importCatalogData(json)
+        return { ...rep, via: 'webview-fetch', report: { ...(rep.report ?? { songs: 0, charts: 0 }), via: 'webview-fetch' } }
+      } catch (fe) {
+        throw new Error(`${nativeErr}\n内置浏览器网络回退也未成功（${String(fe)}）。可在代理软件中为 maimai.lxns.net 指定 DIRECT 规则或切换可用节点后重试；也可在浏览器打开 ${LXNS_CATALOG_URL} 另存为 JSON 后使用“导入本地 LXNS 曲库 JSON”。`)
+      }
+    }
+  }
+  try {
+    const json = await browserFetchJson(LXNS_CATALOG_URL, '公共曲库请求')
+    const rep = await importCatalogData(json)
+    return { ...rep, via: 'webview-fetch' }
+  } catch (fe) {
+    throw new Error(`浏览器预览在线拉取失败（${String(fe)}）。请改用“导入本地 LXNS 曲库 JSON”。`)
+  }
+}
+
+export async function importAliasesData(payload: unknown): Promise<AliasImportResult> {
+  if (isTauri) return invoke<AliasImportResult>('import_aliases_data', { payload })
+  const res = web.importAliasesWeb(webBundle(), payload)
+  memoryBundle = res.bundle
+  return { inserted: res.inserted, skipped: res.skipped, duplicates: res.duplicates, bundle: res.bundle }
+}
+
+export async function refreshLxnsAliases(): Promise<AliasImportResult> {
+  if (isTauri) {
+    try {
+      return await invoke<AliasImportResult>('refresh_lxns_aliases')
+    } catch (e) {
+      const nativeErr = String(e)
+      try {
+        const cur = await getBundle()
+        if (cur.settings?.allowRemoteCatalog === false) throw new Error(nativeErr)
+      } catch (guardErr) {
+        throw new Error(String(guardErr).replace(/^Error:\s*/, ''))
+      }
+      try {
+        const json = await browserFetchJson(LXNS_ALIAS_URL, '内置浏览器请求别名表')
+        return { ...(await importAliasesData(json)), via: 'webview-fetch' }
+      } catch (fe) {
+        throw new Error(`${nativeErr}\n内置浏览器回退也未成功（${String(fe)}）。可在浏览器打开 ${LXNS_ALIAS_URL} 另存为 JSON 后用“导入本地别名 JSON”导入（需先导入公共曲库以映射曲目 ID）。`)
+      }
+    }
+  }
+  try {
+    const json = await browserFetchJson(LXNS_ALIAS_URL, '别名表请求')
+    return await importAliasesData(json)
+  } catch (fe) {
+    throw new Error(`浏览器预览在线拉取别名失败（${String(fe)}），请改用“导入本地别名 JSON”。`)
+  }
+}
+
+export async function recordAttempt(attempt: AttemptRecordInput): Promise<Bundle> {
+  if (isTauri) return invoke<Bundle>('record_attempt', { attempt })
+  const next = web.recordAttemptWeb(webBundle(), attempt as unknown as Record<string, unknown>)
+  memoryBundle = next
+  return next
+}
+
+export async function attemptJudgmentSummary(): Promise<JudgmentSummary> {
+  if (isTauri) return invoke<JudgmentSummary>('attempt_judgment_summary')
+  return web.attemptJudgmentSummaryWeb() as unknown as JudgmentSummary
+}
+
+export async function switchProfile(profileId: string): Promise<Bundle> {
+  if (isTauri) return invoke<Bundle>('switch_profile', { profileId })
+  return setWeb(web.switchProfile(webBundle(), profileId))
+}
+
+export async function createProfile(displayName: string, server = 'CN'): Promise<Bundle> {
+  if (isTauri) return invoke<Bundle>('create_profile', { displayName, server })
+  return setWeb(web.createProfile(webBundle(), displayName, server))
 }
 
 export async function syncLxnsScores(token: string): Promise<{ bundle: Bundle; report?: LxnsSyncReport }> {

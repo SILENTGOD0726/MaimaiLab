@@ -43,6 +43,7 @@ export interface ChartRow {
   songVersionId?: number | null
   manualGroupOverride?: boolean
   noteDesigner?: string | null
+  aliases?: string[]
 }
 
 export interface ScoreRow {
@@ -124,6 +125,9 @@ export interface Bundle {
   schemaVersion: number
   needsOnboarding?: boolean
   profile?: Profile
+  profiles?: Profile[]
+  activeProfileId?: string
+  ratingHistory?: Array<{ observedAt: string; total: number; b35: number; b15: number; ruleset?: string }>
   settings?: Settings
   charts: ChartRow[]
   scores: ScoreRow[]

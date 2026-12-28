@@ -10,6 +10,9 @@ use uuid::Uuid;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
 const MIGRATION_0002: &str = include_str!("../migrations/0002_reliable_sync_and_groups.sql");
+const MIGRATION_0003: &str = include_str!("../migrations/0003_v020_product.sql");
+
+const ACTIVE_PROFILE_KEY: &str = "active_profile_id";
 
 pub fn now() -> String {
     Utc::now().to_rfc3339()
@@ -164,6 +167,7 @@ fn migrate(conn: &Connection) -> DbResult<()> {
     let migrations = [
         (1_i64, "init", MIGRATION_0001),
         (2_i64, "reliable_sync_and_groups", MIGRATION_0002),
+        (3_i64, "v020_product", MIGRATION_0003),
     ];
     for (version, name, sql) in migrations {
         if applied.contains(&version) {
@@ -335,10 +339,11 @@ fn group_from_db(s: &str) -> B50Group {
 }
 
 pub fn bundle(conn: &Connection) -> DbResult<Value> {
+    let profile_id = active_profile_id_opt(conn)?.unwrap_or_default();
     let profile = conn
         .query_row(
-            "SELECT id,display_name,server,demo,created_at FROM profiles ORDER BY demo ASC, updated_at DESC LIMIT 1",
-            [],
+            "SELECT id,display_name,server,demo,created_at FROM profiles WHERE id=?1",
+            params![profile_id],
             |r| {
                 Ok(json!({
                     "id": r.get::<_, String>(0)?,
@@ -356,6 +361,7 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
         return Ok(json!({ "needsOnboarding": true }));
     };
     let profile_id = profile["id"].as_str().unwrap_or("").to_string();
+    let active_profile_id = profile_id.clone();
 
     let settings = conn
         .query_row(
@@ -391,7 +397,7 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
              ORDER BY s.title,c.difficulty_index",
         )
         .map_err(|e| e.to_string())?;
-    let charts = chart_stmt
+    let mut charts = chart_stmt
         .query_map(params![profile_id], |r| {
             Ok(json!({
                 "chartId": r.get::<_,String>(0)?,
@@ -418,6 +424,25 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
+
+    if let Ok(mut a_stmt) = conn.prepare("SELECT song_id, alias FROM aliases ORDER BY id ASC") {
+        let mut by_song: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+        if let Ok(rows) = a_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+            for row in rows.flatten() {
+                let entry = by_song.entry(row.0).or_default();
+                if !entry.contains(&row.1) {
+                    entry.push(row.1);
+                }
+            }
+        }
+        for c in charts.iter_mut() {
+            if let Some(sid) = c.get("songId").and_then(Value::as_str) {
+                if let Some(list) = by_song.get(sid) {
+                    c["aliases"] = json!(list);
+                }
+            }
+        }
+    }
 
     let mut score_stmt = conn
         .prepare(
@@ -492,6 +517,41 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
     let ruleset = ruleset_for_profile(conn, &profile_id)?;
     let b50 = select_b50(candidates, &ruleset);
     let b50_json = serde_json::to_value(&b50).map_err(|e| e.to_string())?;
+    let profiles: Vec<Value> = conn
+        .prepare("SELECT id,display_name,server,demo,created_at FROM profiles ORDER BY demo ASC, created_at ASC")
+        .and_then(|mut st| {
+            let rows = st.query_map([], |r| {
+                Ok(json!({
+                    "id": r.get::<_,String>(0)?,
+                    "displayName": r.get::<_,String>(1)?,
+                    "server": r.get::<_,String>(2)?,
+                    "demo": r.get::<_,bool>(3)?,
+                    "createdAt": r.get::<_,String>(4)?,
+                }))
+            })?;
+            Ok(rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let rating_history: Vec<Value> = conn
+        .prepare(
+            "SELECT observed_at, computed_total, b35_total, b15_total, ruleset FROM (
+                SELECT rowid AS rid, observed_at, computed_total, b35_total, b15_total, ruleset
+                FROM rating_snapshots WHERE profile_id=?1 ORDER BY observed_at DESC, rowid DESC LIMIT 100
+             ) ORDER BY observed_at ASC, rid ASC",
+        )
+        .and_then(|mut st| {
+            let rows = st.query_map(params![profile_id], |r| {
+                Ok(json!({
+                    "observedAt": r.get::<_,String>(0)?,
+                    "total": r.get::<_,Option<i64>>(1)?.unwrap_or(0),
+                    "b35": r.get::<_,i64>(2)?,
+                    "b15": r.get::<_,i64>(3)?,
+                    "ruleset": r.get::<_,String>(4)?,
+                }))
+            })?;
+            Ok(rows.flatten().collect())
+        })
+        .unwrap_or_default();
 
     let mut goal_stmt = conn
         .prepare(
@@ -548,6 +608,9 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
     Ok(json!({
         "schemaVersion": 2,
         "profile": profile,
+        "profiles": profiles,
+        "activeProfileId": active_profile_id,
+        "ratingHistory": rating_history,
         "settings": settings,
         "charts": charts,
         "scores": scores,
@@ -790,6 +853,9 @@ fn import_parsed(
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let report = import_in_tx(&tx, profile_id, records, source_kind)?;
     tx.commit().map_err(|e| format!("提交导入事务失败: {e}"))?;
+    if report.get("inserted").and_then(Value::as_u64).unwrap_or(0) > 0 {
+        record_rating_snapshot(conn, profile_id, source_kind)?;
+    }
     Ok(report)
 }
 
@@ -958,6 +1024,9 @@ pub fn ensure_default_profile(
     if mode == "demo" {
         let id = seed_demo(conn)?;
         ensure_profile_groups(conn, &id)?;
+        recompute_groups_for_profile(conn, &id)?;
+        set_active_profile_id(conn, &id)?;
+        ensure_initial_snapshot(conn, &id)?;
         return Ok(id);
     }
     let existing: Option<String> = conn
@@ -984,6 +1053,8 @@ pub fn ensure_default_profile(
         id
     };
     recompute_groups_for_profile(conn, &id)?;
+    set_active_profile_id(conn, &id)?;
+    ensure_initial_snapshot(conn, &id)?;
     Ok(id)
 }
 
@@ -1159,6 +1230,7 @@ pub fn update_settings(conn: &Connection, profile_id: &str, patch: Value) -> DbR
         tx.commit().map_err(|e| e.to_string())?;
     }
     recompute_groups_for_profile(conn, profile_id)?;
+    record_rating_snapshot(conn, profile_id, "catalog_import")?;
     bundle(conn)
 }
 
@@ -1982,6 +2054,7 @@ fn sync_lxns_scores_inner(
     )?;
     tx.commit()?;
     recompute_groups_for_profile(conn, profile_id)?;
+    record_rating_snapshot(conn, profile_id, "lxns_sync")?;
     Ok(json!({
         "new": new_count, "changed": 0, "unchanged": duplicate_count, "duplicates": duplicate_count,
         "unresolved": unresolved, "utageExcluded": utage_count, "rebound": rebound, "errors": row_errors, "runId": run_id
@@ -2257,6 +2330,7 @@ fn sync_divingfish_scores_inner(
     )?;
     tx.commit()?;
     recompute_groups_for_profile(conn, profile_id)?;
+    record_rating_snapshot(conn, profile_id, "divingfish_sync")?;
     Ok(json!({
         "new": new_count, "changed": 0, "unchanged": duplicate_count, "duplicates": duplicate_count,
         "unresolved": unresolved_remaining, "utageExcluded": utage_count, "rebound": rebound, "errors": row_errors, "runId": run_id,
@@ -2432,6 +2506,7 @@ pub fn restore_scores(conn: &Connection, profile_id: &str, backup: Value) -> DbR
     }
     tx.commit().map_err(|e| format!("提交恢复事务失败: {e}"))?;
     recompute_groups_for_profile(conn, profile_id)?;
+    record_rating_snapshot(conn, profile_id, "backup_restore")?;
     let mut out = report;
     out["restoredGoals"] = json!(restored_goals);
     out["restoredSettings"] = json!(backup.get("settings").is_some());
@@ -2745,4 +2820,702 @@ mod divingfish_db_tests {
         let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
         result
     }
+}
+
+
+// ---------------- v0.2.0 profile pointer, rating snapshots, aliases, attempts ----------------
+
+fn set_active_profile_id(conn: &Connection, profile_id: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT INTO app_state(key,value,updated_at) VALUES (?1,?2,?3)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+        params![ACTIVE_PROFILE_KEY, profile_id, now()],
+    )?;
+    Ok(())
+}
+
+fn active_profile_id_opt(conn: &Connection) -> DbResult<Option<String>> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM app_state WHERE key=?1",
+            params![ACTIVE_PROFILE_KEY],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(pid) = stored {
+        if !pid.trim().is_empty() {
+            let exists: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM profiles WHERE id=?1",
+                params![pid],
+                |r| r.get(0),
+            )?;
+            if exists > 0 {
+                return Ok(Some(pid));
+            }
+        }
+    }
+    let fallback: Option<String> = conn
+        .query_row(
+            "SELECT id FROM profiles ORDER BY demo ASC, updated_at DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(pid) = &fallback {
+        set_active_profile_id(conn, pid)?;
+    }
+    Ok(fallback)
+}
+
+pub fn current_profile_id(conn: &Connection) -> DbResult<String> {
+    active_profile_id_opt(conn)?.ok_or_else(|| "尚未建立任何档案".into())
+}
+
+fn ensure_initial_snapshot(conn: &Connection, profile_id: &str) -> DbResult<()> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM rating_snapshots WHERE profile_id=?1",
+        params![profile_id],
+        |r| r.get(0),
+    )?;
+    if count == 0 {
+        record_rating_snapshot(conn, profile_id, "initial")?;
+    }
+    Ok(())
+}
+
+fn load_score_candidates(conn: &Connection, profile_id: &str) -> DbResult<Vec<ScoreCandidate>> {
+    let sql: &str = "SELECT o.id,o.chart_id,o.song_title,o.chart_type,o.difficulty_index,
+                    o.achievement_1e4,o.dx_score,o.fc,o.fs,o.rating_reported,o.source_kind,
+                    o.played_at,o.observed_at,CASE WHEN o.chart_type='UTAGE' THEN 'excluded' ELSE COALESCE(pcg.b50_group,'unknown') END,cr.constant_x10,cr.level_display
+             FROM score_observations o
+             LEFT JOIN charts c ON c.id=o.chart_id
+             LEFT JOIN profile_chart_groups pcg ON pcg.chart_id=c.id AND pcg.profile_id=?1
+             LEFT JOIN chart_revisions cr ON cr.id=COALESCE(c.current_rev,(
+                SELECT id FROM chart_revisions WHERE chart_id=c.id ORDER BY created_at DESC LIMIT 1))
+             WHERE o.profile_id=?1
+             ORDER BY COALESCE(o.played_at,o.observed_at) DESC, o.created_at DESC";
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![profile_id], |r| {
+        let group: String = r.get(13)?;
+        let score_id: String = r.get(0)?;
+        let db_chart_id: Option<String> = r.get(1)?;
+        let chart_key = db_chart_id.unwrap_or_else(|| {
+            format!(
+                "unbound:{}:{}:{}",
+                r.get::<_, String>(2).unwrap_or_default(),
+                r.get::<_, String>(3).unwrap_or_default(),
+                r.get::<_, i64>(4).unwrap_or(0)
+            )
+        });
+        Ok(ScoreCandidate {
+            score_id,
+            chart_id: chart_key,
+            group_kind: group_from_db(&group),
+            title: r.get::<_, String>(2)?,
+            difficulty_index: r.get::<_, i64>(4)?,
+            level_display: r.get::<_, Option<String>>(15)?,
+            constant_x10: r.get::<_, Option<i64>>(14)?,
+            achievement_1e4: r.get::<_, i64>(5)?,
+            fc: r.get::<_, Option<String>>(7)?,
+            reported_rating: r.get::<_, Option<i64>>(9)?,
+            played_at: r.get::<_, Option<String>>(11)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for c in rows {
+        out.push(c?);
+    }
+    Ok(out)
+}
+
+pub fn record_rating_snapshot(conn: &Connection, profile_id: &str, notes: &str) -> DbResult<bool> {
+    let ruleset = ruleset_for_profile(conn, profile_id)?;
+    let candidates = load_score_candidates(conn, profile_id)?;
+    let b50 = select_b50(candidates, &ruleset);
+    if b50.eligible_chart_count == 0 {
+        return Ok(false);
+    }
+    let ts = now();
+    let last: Option<(i64, i64, i64, String)> = conn
+        .query_row(
+            "SELECT COALESCE(computed_total,-1),b35_total,b15_total,observed_at FROM rating_snapshots WHERE profile_id=?1 ORDER BY rowid DESC LIMIT 1",
+            params![profile_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()?;
+    if let Some((lt, l35, l15, lobs)) = &last {
+        let same_second = lobs.len() >= 19 && ts.len() >= 19 && lobs[..19] == ts[..19];
+        if *lt == b50.total && *l35 == b50.old_total && *l15 == b50.new_total && same_second {
+            return Ok(false);
+        }
+    }
+
+    let tx = conn.unchecked_transaction()?;
+    let snapshot_id = new_id("rsnap");
+    tx.execute(
+        "INSERT INTO rating_snapshots(id,profile_id,observed_at,ruleset,b35_total,b15_total,computed_total,coverage,notes,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?3)",
+        params![
+            snapshot_id,
+            profile_id,
+            ts,
+            ruleset.id,
+            b50.old_total,
+            b50.new_total,
+            b50.total,
+            b50.coverage,
+            notes,
+        ],
+    )?;
+    for (idx, item) in b50.old.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO b50_items(id,snapshot_id,group_kind,rank_position,chart_id,score_id,rating,achievement_1e4,created_at)
+             VALUES (?1,?2,'old',?3,?4,?5,?6,?7,?8)",
+            params![new_id("b50it"), snapshot_id, (idx + 1) as i64, item.chart_id, item.score_id, item.rating, item.achievement_1e4, ts],
+        )?;
+    }
+    for (idx, item) in b50.new.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO b50_items(id,snapshot_id,group_kind,rank_position,chart_id,score_id,rating,achievement_1e4,created_at)
+             VALUES (?1,?2,'new',?3,?4,?5,?6,?7,?8)",
+            params![new_id("b50it"), snapshot_id, (idx + 1) as i64, item.chart_id, item.score_id, item.rating, item.achievement_1e4, ts],
+        )?;
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+pub fn switch_profile(conn: &Connection, profile_id: &str) -> DbResult<Value> {
+    let pid = profile_id.trim();
+    let exists: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM profiles WHERE id=?1",
+        params![pid],
+        |r| r.get(0),
+    )?;
+    if exists == 0 {
+        return Err("要切换的档案不存在".into());
+    }
+    set_active_profile_id(conn, pid)?;
+    ensure_profile_groups(conn, pid)?;
+    recompute_groups_for_profile(conn, pid)?;
+    bundle(conn)
+}
+
+pub fn create_profile(conn: &Connection, display_name: &str, server: Option<&str>) -> DbResult<Value> {
+    let name = display_name.trim();
+    if name.is_empty() {
+        return Err("档案昵称不能为空".into());
+    }
+    if name.chars().count() > 64 {
+        return Err("档案昵称不能超过 64 个字符".into());
+    }
+    let srv = server.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("CN").to_uppercase();
+    if !matches!(srv.as_str(), "CN" | "JP" | "INTL") {
+        return Err("服务器 / 地区仅支持 CN、JP 或 INTL".into());
+    }
+    let id = new_id("profile");
+    let ts = now();
+    conn.execute(
+        "INSERT INTO profiles(id,display_name,server,demo,created_at,updated_at) VALUES (?1,?2,?3,0,?4,?4)",
+        params![id, name, srv, ts],
+    )?;
+    conn.execute(
+        "INSERT INTO app_settings(profile_id,theme,server,game_version,game_version_id,ruleset,rating_source_preference,updated_at)
+         VALUES (?1,'dark',?2,'舞萌DX 2027',26000,'auto','reported_first',?3)",
+        params![id, srv, ts],
+    )?;
+    set_active_profile_id(conn, &id)?;
+    ensure_profile_groups(conn, &id)?;
+    recompute_groups_for_profile(conn, &id)?;
+    bundle(conn)
+}
+
+pub fn import_lxns_aliases(conn: &Connection, body: &Value) -> DbResult<Value> {
+    let root = extract_data(body).unwrap_or(body);
+    let list_val = root
+        .get("aliases")
+        .or_else(|| body.get("aliases"))
+        .unwrap_or(root);
+    if !list_val.is_array() && !list_val.is_object() {
+        return Err("别名 JSON 格式不正确：应为 {\"aliases\":[{\"song_id\":数字,\"aliases\":[\"别名\"]}]} 或别名对象数组".into());
+    }
+
+    let mut entries: Vec<(String, Vec<String>)> = Vec::new();
+    if let Some(arr) = list_val.as_array() {
+        for item in arr {
+            if let Some(obj) = item.as_object() {
+                let raw_sid = obj
+                    .get("song_id")
+                    .or_else(|| obj.get("songId"))
+                    .or_else(|| obj.get("id"));
+                let sid = match raw_sid {
+                    Some(Value::Number(n)) => Some(n.to_string()),
+                    Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    _ => None,
+                };
+                let mut names: Vec<String> = Vec::new();
+                if let Some(aliases) = obj.get("aliases").and_then(Value::as_array) {
+                    for a in aliases {
+                        if let Some(s) = a.as_str() {
+                            names.push(s.to_string());
+                        }
+                    }
+                } else if let Some(s) = obj.get("alias").and_then(Value::as_str) {
+                    names.push(s.to_string());
+                }
+                if let Some(ext) = sid {
+                    entries.push((ext, names));
+                }
+            }
+        }
+    } else if let Some(obj) = list_val.as_object() {
+        for (k, v) in obj {
+            if let Some(arr) = v.as_array() {
+                let names: Vec<String> = arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect();
+                entries.push((k.trim().to_string(), names));
+            }
+        }
+    }
+
+    let mut song_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    {
+        let mut st = conn.prepare("SELECT external_id, song_id FROM song_external_ids WHERE provider='lxns'")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows.flatten() {
+            song_map.insert(r.0, r.1);
+        }
+    }
+
+    let ts = now();
+    let tx = conn.unchecked_transaction()?;
+    let mut inserted: usize = 0;
+    let mut skipped: usize = 0;
+    let mut duplicates: usize = 0;
+    for (ext_id, names) in &entries {
+        let local_song = song_map.get(ext_id);
+        for name in names {
+            let clean = name.trim();
+            if clean.is_empty() || clean.chars().count() > 200 {
+                skipped += 1;
+                continue;
+            }
+            let norm = title_key(clean);
+            if norm.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            match local_song {
+                Some(sid) => {
+                    let changed = tx.execute(
+                        "INSERT OR IGNORE INTO aliases(provider,song_id,alias,normalized_alias,created_at)
+                         VALUES ('lxns',?1,?2,?3,?4)",
+                        params![sid, clean, norm, ts],
+                    )?;
+                    if changed > 0 {
+                        inserted += changed;
+                    } else {
+                        duplicates += 1;
+                    }
+                }
+                None => {
+                    skipped += 1;
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(json!({
+        "inserted": inserted,
+        "skipped": skipped,
+        "duplicates": duplicates,
+        "matchedSongs": song_map.len(),
+    }))
+}
+
+pub fn record_attempt(conn: &Connection, profile_id: &str, input: &Value) -> DbResult<Value> {
+    if !input.is_object() {
+        return Err("attempt 必须为 JSON 对象".into());
+    }
+    let chart_id = input
+        .get("chartId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("缺少 chartId")?;
+    let chart_info: Option<(String, String, i64)> = conn
+        .query_row(
+            "SELECT s.title, c.chart_type, c.difficulty_index FROM charts c JOIN songs s ON s.id=c.song_id WHERE c.id=?1",
+            params![chart_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let (song_title, chart_type, difficulty_index) = chart_info.ok_or("所选谱面在当前曲库中不存在")?;
+
+    let achievement: i64 = input
+        .get("achievement1e4")
+        .and_then(Value::as_i64)
+        .ok_or("achievement1e4 必须为整数（例如 100.0000% 传 1000000）")?;
+    if !(0..=1_010_000).contains(&achievement) {
+        return Err(format!("achievement1e4 超出 0..=1010000 范围: {achievement}").into());
+    }
+    let opt_i64 = |key: &str| -> DbResult<Option<i64>> {
+        match input.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let n = v.as_i64().ok_or_else(|| format!("{key} 必须为整数"))?;
+                if n < 0 {
+                    return Err(format!("{key} 不能为负数").into());
+                }
+                Ok(Some(n))
+            }
+        }
+    };
+    let dx_score = opt_i64("dxScore")?;
+    let fc = input
+        .get("fc")
+        .and_then(Value::as_str)
+        .and_then(|s| normalize_fc(Some(s)));
+    let fs = input
+        .get("fs")
+        .and_then(Value::as_str)
+        .and_then(|s| normalize_fs(Some(s)));
+    let played_at = input
+        .get("playedAt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Validate judgment buckets before writing anything. Missing fields stay None -> SQL NULL (never 0).
+    let mut buckets: Vec<(String, [Option<i64>; 7])> = Vec::new();
+    if let Some(jud) = input.get("judgments") {
+        if !jud.is_null() {
+            let obj = jud.as_object().ok_or("judgments 必须为对象或 null")?;
+            for (nt, val) in obj {
+                if val.is_null() {
+                    continue;
+                }
+                if !matches!(nt.as_str(), "tap" | "hold" | "slide" | "touch" | "break") {
+                    return Err(format!("不支持的判定 note_type: {nt}").into());
+                }
+                if !val.is_object() {
+                    return Err(format!("判定桶 {nt} 必须为对象").into());
+                }
+                let fields = ["criticalPerfect", "perfect", "great", "good", "miss", "fast", "late"];
+                let mut nums: [Option<i64>; 7] = [None; 7];
+                for (i, fk) in fields.iter().enumerate() {
+                    match val.get(fk) {
+                        None | Some(Value::Null) => nums[i] = None,
+                        Some(v) => {
+                            let n = v.as_i64().ok_or_else(|| format!("{nt}.{fk} 必须为整数"))?;
+                            if n < 0 {
+                                return Err(format!("{nt}.{fk} 不能为负数").into());
+                            }
+                            nums[i] = Some(n);
+                        }
+                    }
+                }
+                buckets.push((nt.clone(), nums));
+            }
+        }
+    }
+
+    // Only keep basename of screenshot filename; never persist local full paths.
+    let image_basename: Option<String> = input
+        .get("evidenceImageName")
+        .and_then(Value::as_str)
+        .and_then(|raw| {
+            let name = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+            if name.is_empty() { None } else { Some(name.chars().take(180).collect()) }
+        });
+    let mut note_text = input
+        .get("notes")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(img) = &image_basename {
+        let tag = format!("对照截图文件：{img}");
+        note_text = Some(match note_text {
+            Some(n) => format!("{n}（{tag}）"),
+            None => tag,
+        });
+    }
+
+    let best: Option<i64> = conn.query_row(
+        "SELECT MAX(achievement_1e4) FROM score_observations WHERE profile_id=?1 AND chart_id=?2",
+        params![profile_id, chart_id],
+        |r| r.get(0),
+    )?;
+    let update_best = best.map_or(true, |b| achievement > b);
+
+    let ts = now();
+    let attempt_id = new_id("attempt");
+    let session_id = new_id("session");
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT INTO play_sessions(id,profile_id,started_at,ended_at,source_kind,notes,created_at)
+         VALUES (?1,?2,?3,?3,'manual',?4,?3)",
+        params![session_id, profile_id, ts, note_text],
+    )?;
+    tx.execute(
+        "INSERT INTO play_attempts(id,session_id,profile_id,chart_id,achievement_1e4,dx_score,played_at,evidence_id,notes,created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,NULL,?8,?9)",
+        params![attempt_id, session_id, profile_id, chart_id, achievement, dx_score, played_at.clone().unwrap_or_else(|| ts.clone()), note_text, ts],
+    )?;
+    for (nt, nums) in &buckets {
+        tx.execute(
+            "INSERT INTO judgments(attempt_id,note_type,critical_perfect,perfect,great,good,miss,fast,late,confidence,evidence_type,created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,'manual','manual',?10)",
+            params![
+                attempt_id, nt, nums[0], nums[1], nums[2], nums[3], nums[4], nums[5], nums[6], ts
+            ],
+        )?;
+    }
+    if update_best {
+        let score_id = new_id("score");
+        let source_hash = sha256_hex(&format!("manual_attempt|{profile_id}|{attempt_id}"));
+        tx.execute(
+            "INSERT INTO score_observations(id,profile_id,chart_id,song_title,chart_type,difficulty_index,observed_at,played_at,achievement_1e4,dx_score,fc,fs,source_kind,source_hash,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'manual',?13,?7,?7)",
+            params![
+                score_id, profile_id, chart_id, song_title, chart_type, difficulty_index,
+                ts, played_at.clone().unwrap_or_else(|| ts.clone()), achievement, dx_score, fc, fs, source_hash
+            ],
+        )?;
+    }
+    tx.commit()?;
+    record_rating_snapshot(conn, profile_id, "record_attempt")?;
+    bundle(conn)
+}
+
+#[cfg(test)]
+mod v020_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_db_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("ml-v020-{tag}-{}.db", Uuid::new_v4()))
+    }
+
+    fn cleanup_db(path: &Path) {
+        for ext in ["", "-wal", "-shm"] {
+            let p = format!("{}{}", path.display(), ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    fn seed_one_lxns_song(conn: &Connection) -> DbResult<()> {
+        upsert_lxns_catalog(conn, &json!({
+            "data": { "songs": [
+                { "id": 1001, "title": "群青", "artist": "YOASOBI", "version": 24500, "release_date": "2024-06-06",
+                  "difficulties": { "standard": [], "dx": [
+                    { "type": "dx", "difficulty": 3, "level": "12+", "level_value": 12.7, "version": 24500, "release_date": "2024-06-06" }
+                  ], "utage": [] } },
+                { "id": 2222, "title": "Test No Alias Song", "version": 25500, "release_date": "2025-06-06",
+                  "difficulties": { "standard": [], "dx": [
+                    { "type": "dx", "difficulty": 3, "level": "13", "level_value": 13.0, "version": 25500, "release_date": "2025-06-06" }
+                  ], "utage": [] } }
+            ] }
+        }))?;
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_persisted_after_import_and_returned_in_bundle() -> DbResult<()> {
+        let p = temp_db_path("snap");
+        let conn = open_database(&p)?;
+        let r = (|| -> DbResult<()> {
+            let pid = ensure_default_profile(&conn, "local", "快照测试")?;
+            seed_one_lxns_song(&conn)?;
+            let before: i64 = conn.query_row("SELECT COUNT(*) FROM rating_snapshots WHERE profile_id=?1", params![pid], |r| r.get(0))?;
+            assert_eq!(before, 0, "empty profile must not write fake snapshots");
+            let report = import_values(&conn, &pid, vec![json!({
+                "song_title": "群青", "chart_type": "DX", "difficulty_index": 3,
+                "achievement": "100.5000", "played_at": "2026-12-20T20:00:00+08:00"
+            })], "json")?;
+            assert_eq!(report["inserted"].as_u64(), Some(1));
+            let after: i64 = conn.query_row("SELECT COUNT(*) FROM rating_snapshots WHERE profile_id=?1", params![pid], |r| r.get(0))?;
+            assert_eq!(after, 1);
+            let b = bundle(&conn)?;
+            let hist = b["ratingHistory"].as_array().unwrap();
+            assert_eq!(hist.len(), 1);
+            assert_eq!(hist[0]["total"].as_i64().unwrap(), b["b50"]["total"].as_i64().unwrap());
+            assert!(b["activeProfileId"].as_str().is_some());
+            assert!(b["profiles"].as_array().unwrap().len() >= 1);
+            Ok(())
+        })();
+        cleanup_db(&p);
+        r
+    }
+
+    #[test]
+    fn record_attempt_missing_fields_stay_null_and_higher_score_updates_best() -> DbResult<()> {
+        let p = temp_db_path("attempt");
+        let conn = open_database(&p)?;
+        let r = (|| -> DbResult<()> {
+            let pid = ensure_default_profile(&conn, "local", "录入测试")?;
+            seed_one_lxns_song(&conn)?;
+            let chart_id: String = conn.query_row("SELECT id FROM charts LIMIT 1", [], |r| r.get(0))?;
+            let b1 = record_attempt(&conn, &pid, &json!({
+                "chartId": chart_id, "achievement1e4": 1_002_500, "dxScore": 3100, "fc": "FC",
+                "notes": "只填了部分判定",
+                "judgments": { "tap": { "perfect": 400, "miss": 0, "late": 2 }, "hold": { "criticalPerfect": 40 } },
+                "evidenceImageName": "C:\\Users\\test\\Pictures\\result1.png"
+            }))?;
+            assert!(b1["scores"].as_array().unwrap().iter().any(|s| s["achievement1e4"] == 1_002_500));
+            let tap_nulls: (Option<i64>, Option<i64>, Option<i64>, Option<i64>) = conn.query_row(
+                "SELECT perfect, miss, fast, great FROM judgments WHERE note_type='tap'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            assert_eq!(tap_nulls, (Some(400), Some(0), None, None), "未填的 fast/great 必须存 NULL，0 是用户明确填的合法值");
+            let hold_row: (Option<i64>, Option<i64>) = conn.query_row(
+                "SELECT critical_perfect, perfect FROM judgments WHERE note_type='hold'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert_eq!(hold_row, (Some(40), None));
+            let jud_total: i64 = conn.query_row("SELECT COUNT(*) FROM judgments", [], |r| r.get(0))?;
+            assert_eq!(jud_total, 2, "只插入明确提供的判定桶");
+            let note_txt: String = conn.query_row("SELECT notes FROM play_attempts", [], |r| r.get(0))?;
+            assert!(note_txt.contains("result1.png") && !note_txt.contains("C:\\Users"), "只存文件名不存本机路径");
+            let s_count: i64 = conn.query_row("SELECT COUNT(*) FROM score_observations WHERE achievement_1e4=1002500", [], |r| r.get(0))?;
+            assert_eq!(s_count, 1);
+
+            // lower score does not update best observation
+            record_attempt(&conn, &pid, &json!({ "chartId": chart_id, "achievement1e4": 990_000 }))?;
+            let best_now: i64 = conn.query_row("SELECT MAX(achievement_1e4) FROM score_observations WHERE chart_id=?1", params![chart_id], |r| r.get(0))?;
+            assert_eq!(best_now, 1_002_500);
+            let attempts_count: i64 = conn.query_row("SELECT COUNT(*) FROM play_attempts", [], |r| r.get(0))?;
+            assert_eq!(attempts_count, 2);
+            // out of range rejects and rolls back
+            assert!(record_attempt(&conn, &pid, &json!({ "chartId": chart_id, "achievement1e4": 1_050_000 })).is_err());
+            assert!(record_attempt(&conn, &pid, &json!({ "chartId": chart_id, "achievement1e4": 1_001_000, "judgments": { "bad_type": {} } })).is_err());
+            let after_reject: i64 = conn.query_row("SELECT COUNT(*) FROM play_attempts", [], |r| r.get(0))?;
+            assert_eq!(after_reject, 2, "非法参数必须整体回滚不留脏记录");
+            let js = judgment_summary(&conn, &pid)?;
+            assert_eq!(js["totalAttempts"].as_i64(), Some(2));
+            assert_eq!(js["noteTypes"][0]["perfect"].as_i64(), Some(400));
+            assert_eq!(js["noteTypes"][0]["fast"], Value::Null, "全桶未填 fast 时聚合值必须为 null 而非 0");
+            Ok(())
+        })();
+        cleanup_db(&p);
+        r
+    }
+
+    #[test]
+    fn profile_switch_create_and_clear_demo_persist_active_pointer() -> DbResult<()> {
+        let p = temp_db_path("profile");
+        let conn = open_database(&p)?;
+        let r = (|| -> DbResult<()> {
+            let p1 = ensure_default_profile(&conn, "local", "主档案")?;
+            seed_one_lxns_song(&conn)?;
+            import_values(&conn, &p1, vec![json!({ "song_title": "群青", "chart_type": "DX", "difficulty_index": 3, "achievement": "100.0" })], "json")?;
+            assert_eq!(current_profile_id(&conn)?, p1);
+            let demo_b = ensure_default_profile(&conn, "demo", "演示")?;
+            assert_eq!(demo_b, "profile_demo");
+            assert_eq!(current_profile_id(&conn)?, "profile_demo", "进入演示档案后持久化指针必须指向演示档案");
+            let b_demo = bundle(&conn)?;
+            assert_eq!(b_demo["activeProfileId"], "profile_demo");
+            assert!(b_demo["profile"]["demo"].as_bool().unwrap());
+            let demo_score_count = b_demo["scores"].as_array().unwrap().len();
+            assert_eq!(demo_score_count, 50);
+            assert_eq!(b_demo["b50"]["old"].as_array().unwrap().len(), 35);
+            assert_eq!(b_demo["b50"]["new"].as_array().unwrap().len(), 15);
+
+            let b_new = create_profile(&conn, "小号档案", Some("JP"))?;
+            let pid2 = b_new["activeProfileId"].as_str().unwrap().to_string();
+            assert_ne!(pid2, p1);
+            assert_ne!(pid2, "profile_demo");
+            assert_eq!(b_new["scores"].as_array().unwrap().len(), 0, "新建档案必须相互隔离");
+            assert_eq!(b_new["profile"]["server"], "JP");
+            assert_eq!(current_profile_id(&conn)?, pid2);
+
+            let b_back = switch_profile(&conn, &p1)?;
+            assert_eq!(b_back["activeProfileId"], p1.as_str());
+            assert!(b_back["scores"].as_array().unwrap().len() == 1);
+            switch_profile(&conn, "profile_demo")?;
+            clear_demo(&conn)?;
+            let active_after_clear = current_profile_id(&conn)?;
+            assert_ne!(active_after_clear, "profile_demo", "清除演示后不能停留在已删除档案");
+            assert_eq!(bundle(&conn)?["profile"]["demo"].as_bool(), Some(false));
+            Ok(())
+        })();
+        cleanup_db(&p);
+        r
+    }
+
+    #[test]
+    fn lxns_live_aliases_map_to_local_song_id_and_idempotent() -> DbResult<()> {
+        let p = temp_db_path("alias");
+        let conn = open_database(&p)?;
+        let r = (|| -> DbResult<()> {
+            let _pid = ensure_default_profile(&conn, "local", "别名测试")?;
+            seed_one_lxns_song(&conn)?;
+            // 1001 is NOT in our catalog -> skipped; real fixture has song_id 1001? Use live fixture and verify schema + skip count, plus custom fixture for 1001 mapping.
+            let live: Value = serde_json::from_str(include_str!("../tests/fixtures/lxns-alias-live.json")).unwrap();
+            assert!(live["aliases"].is_array());
+            let r_live = import_lxns_aliases(&conn, &live)?;
+            assert!(r_live["inserted"].as_u64().is_some());
+            let b_live = bundle(&conn)?;
+            let total_mapped_aliases: usize = b_live["charts"].as_array().unwrap().iter().filter_map(|c| c["aliases"].as_array()).map(|a| a.len()).sum();
+            assert_eq!(total_mapped_aliases as u64, r_live["inserted"].as_u64().unwrap());
+
+            let payload = json!({ "aliases": [
+                { "song_id": 1001, "aliases": ["群青", "yoasobi群青", "  群青  "] },
+                { "song_id": 999999, "aliases": ["不在本地曲库的别名"] }
+            ] });
+            let r1 = import_lxns_aliases(&conn, &payload)?;
+            // 2 unique for 1001 (third dedup normalized), 1 skipped for unknown 999999
+            assert_eq!(r1["inserted"].as_u64(), Some(2), "actual inserted: {r1}");
+            assert_eq!(r1["skipped"].as_u64(), Some(1), "actual skipped: {r1}");
+            let r2 = import_lxns_aliases(&conn, &payload)?;
+            assert_eq!(r2["inserted"].as_u64(), Some(0), "重复导入必须幂等");
+            let b = bundle(&conn)?;
+            let target = b["charts"].as_array().unwrap().iter().find(|c| c["title"] == "群青").unwrap();
+            let arr = target["aliases"].as_array().unwrap();
+            assert!(arr.contains(&json!("群青")) && arr.contains(&json!("yoasobi群青")));
+            let local_song_id = target["songId"].as_str().unwrap().to_string();
+            let db_song_id: String = conn.query_row("SELECT song_id FROM aliases WHERE alias='yoasobi群青'", [], |r| r.get(0))?;
+            assert_eq!(db_song_id, local_song_id, "aliases.song_id 必须存本地 songs.id 而非外部数字 ID");
+            Ok(())
+        })();
+        cleanup_db(&p);
+        r
+    }
+}
+
+
+pub fn judgment_summary(conn: &Connection, profile_id: &str) -> DbResult<Value> {
+    let total_attempts: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM play_attempts WHERE profile_id=?1",
+        params![profile_id],
+        |r| r.get(0),
+    )?;
+    let mut note_types = Vec::new();
+    for nt in ["tap", "hold", "slide", "touch", "break"] {
+        let row: Value = conn
+            .query_row(
+                "SELECT COUNT(*), SUM(j.critical_perfect), SUM(j.perfect), SUM(j.great), SUM(j.good), SUM(j.miss), SUM(j.fast), SUM(j.late)
+                 FROM judgments j JOIN play_attempts a ON a.id=j.attempt_id
+                 WHERE a.profile_id=?1 AND j.note_type=?2",
+                params![profile_id, nt],
+                |r| {
+                    Ok(json!({
+                        "noteType": nt,
+                        "count": r.get::<_, i64>(0)?,
+                        "criticalPerfect": r.get::<_, Option<i64>>(1)?,
+                        "perfect": r.get::<_, Option<i64>>(2)?,
+                        "great": r.get::<_, Option<i64>>(3)?,
+                        "good": r.get::<_, Option<i64>>(4)?,
+                        "miss": r.get::<_, Option<i64>>(5)?,
+                        "fast": r.get::<_, Option<i64>>(6)?,
+                        "late": r.get::<_, Option<i64>>(7)?,
+                    }))
+                },
+            )?;
+        note_types.push(row);
+    }
+    Ok(json!({ "totalAttempts": total_attempts, "noteTypes": note_types }))
 }

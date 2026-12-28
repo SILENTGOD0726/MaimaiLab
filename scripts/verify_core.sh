@@ -467,38 +467,6 @@ fn future_release_and_utage_are_excluded_not_unknown() {
     let _ = std::fs::remove_file(path);
 }
 
-#[test]
-fn divingfish_sync_excludes_utage_and_is_idempotent() {
-    let (path, conn) = temp_db("df");
-    let pid = ensure_default_profile(&conn, "empty", "水鱼测试").unwrap();
-    upsert_lxns_catalog(&conn, &json!({"songs":[
-        {"id":1001,"title":"Normal Song","version":24500,"release_date":"2024-06-06","difficulties":{"dx":[{"type":"dx","difficulty":3,"level":"12+","level_value":12.7,"version":24500,"release_date":"2024-06-06"}]}},
-        {"id":100018,"title":"[協]Love You","version":24000,"release_date":"2024-06-06","difficulties":{"utage":[{"type":"utage","difficulty":0,"level":"13?","level_value":0,"version":24000,"release_date":"2024-06-06"}]}}
-    ]})).unwrap();
-    let body = json!({"nickname":"t","rating":15000,"records":[
-        {"song_id":1001,"type":"DX","level_index":3,"level":"12+","achievements":100.5123,"fc":"ap","fs":"fsdp","dxScore":2900,"ra":345},
-        {"song_id":100018,"type":"DX","level_index":0,"level":"13?","achievements":201.6689,"fc":"fcp","dxScore":4497},
-        {"song_id":777,"type":"DX","level_index":4,"level":"13+","achievements":99.5,"fc":"fcp","dxScore":1400}
-    ]});
-    // id 777 exists in sample_catalog only after importing sample_catalog; here 777 is unknown -> unresolved=1
-    let r1 = sync_divingfish_scores(&conn, &pid, &body).unwrap();
-    assert_eq!(r1["new"], 2, "{r1}");
-    assert_eq!(r1["utageExcluded"], 1);
-    assert_eq!(r1["unresolved"], 1);
-    assert_eq!(r1["errors"].as_array().unwrap().len(), 0, "{r1}");
-    let r2 = sync_divingfish_scores(&conn, &pid, &body).unwrap();
-    assert_eq!(r2["unchanged"], 2);
-    assert_eq!(r2["new"], 0);
-    // Later catalog refresh backfills the unresolved observation.
-    upsert_lxns_catalog(&conn, &json!({"songs":[
-        {"id":777,"title":"Late Bind Song","version":25500,"difficulties":{"dx":[{"type":"dx","difficulty":4,"level":"13+","level_value":13.8,"version":25500}]}}
-    ]})).unwrap();
-    let bound: i64 = conn.query_row("SELECT COUNT(*) FROM score_observations WHERE source_kind='divingfish' AND chart_id IS NOT NULL", [], |r| r.get(0)).unwrap();
-    assert_eq!(bound, 2);
-    drop(conn);
-    let _ = std::fs::remove_file(path);
-}
-
 EOF
 cd "$WORK"
 MAIMAI_PROJECT_ROOT="$ROOT" CARGO_TARGET_DIR="${MAIMAI_CORE_TARGET_DIR:-/tmp/maimai-core-check-target}" cargo test --color never

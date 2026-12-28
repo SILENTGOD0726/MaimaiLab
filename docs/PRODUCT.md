@@ -1,4 +1,4 @@
-# 产品需求基线 · MaimaiLab v0.1.4-preview
+# 产品需求基线 · MaimaiLab v0.2.0-preview
 
 ## 1. 定位
 

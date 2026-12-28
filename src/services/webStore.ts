@@ -1,5 +1,5 @@
 import { parseAchievement, selectB50ForSettings } from '../domain/rating'
-import type { BackupDocument, Bundle, ChartRow, Goal, GroupKind, ImportReport, ScoreRow, Settings } from '../domain/types'
+import type { BackupDocument, Bundle, ChartRow, Goal, GroupKind, ImportReport, Profile, ScoreRow, Settings } from '../domain/types'
 
 const KEY = 'maimailab.web-preview.v1'
 const nowIso = () => new Date().toISOString()
@@ -32,7 +32,28 @@ export function loadBundle(): Bundle | null {
   }
 }
 
+const MAP_KEY = 'maimailab.web-profile-map.v1'
+const ATTEMPTS_KEY = 'maimailab.web-attempts.v1'
+
+function loadProfileMap(): Record<string, Bundle> {
+  try {
+    const raw = localStorage.getItem(MAP_KEY)
+    return raw ? JSON.parse(raw) as Record<string, Bundle> : {}
+  } catch { return {} }
+}
+
 export function saveBundle(bundle: Bundle) {
+  try {
+    if (bundle.profile?.id) {
+      const map = loadProfileMap()
+      map[bundle.profile.id] = bundle
+      const profiles = Object.values(map).map((b) => b.profile).filter(Boolean) as Profile[]
+      bundle.profiles = profiles
+      bundle.activeProfileId = bundle.profile.id
+      map[bundle.profile.id] = bundle
+      localStorage.setItem(MAP_KEY, JSON.stringify(map))
+    }
+  } catch { /* ignore quota errors */ }
   localStorage.setItem(KEY, JSON.stringify(bundle))
 }
 
@@ -327,6 +348,17 @@ export function deleteScore(bundle: Bundle, scoreId: string): Bundle {
 
 export function clearDemo(): Bundle | null {
   localStorage.removeItem(KEY)
+  try {
+    const map = loadProfileMap()
+    delete map['profile_demo']
+    localStorage.setItem(MAP_KEY, JSON.stringify(map))
+    const remaining = Object.values(map)
+    if (remaining.length) {
+      const next = remaining[0]
+      localStorage.setItem(KEY, JSON.stringify(next))
+      return next
+    }
+  } catch { /* ignore */ }
   return null
 }
 
@@ -482,4 +514,128 @@ export function restoreBundle(bundle: Bundle, backup: unknown): { bundle: Bundle
   refreshWebDerived(next)
   saveBundle(next)
   return { bundle: next, report: { ...dry.report, restoredGoals, restoredSettings: !!raw.settings } }
+}
+
+// ---------------- v0.2.0 browser-preview parity helpers ----------------
+
+export function switchProfile(current: Bundle, profileId: string): Bundle {
+  const map = loadProfileMap()
+  if (current.profile?.id) map[current.profile.id] = current
+  const target = map[profileId]
+  if (!target?.profile) throw new Error('目标档案不存在')
+  target.activeProfileId = profileId
+  saveBundle(target)
+  localStorage.setItem(KEY, JSON.stringify(target))
+  return target
+}
+
+export function createProfile(current: Bundle, displayName: string, server = 'CN'): Bundle {
+  const name = displayName.trim()
+  if (!name) throw new Error('档案昵称不能为空')
+  const map = loadProfileMap()
+  if (current.profile?.id) map[current.profile.id] = current
+  const ts = nowIso()
+  const pid = id('profile_web')
+  const fresh: Bundle = {
+    schemaVersion: 2,
+    profile: { id: pid, displayName: name, server, demo: false, createdAt: ts },
+    settings: {
+      theme: 'dark', server, gameVersion: '舞萌DX 2027', gameVersionId: 26000, ruleset: 'auto',
+      ratingSourcePreference: 'reported_first', allowRemoteCatalog: true, cacheTtlHours: 24, anonymizeExports: true
+    },
+    charts: [], scores: [], goals: [], b50: selectB50ForSettings([]), latestSync: null, ratingHistory: []
+  }
+  // share existing public catalog (read-only catalog shared across profiles, groups recomputed per profile)
+  if (current.charts.some((c) => c.originVersion)) {
+    fresh.charts = structuredClone(current.charts).map((c) => ({ ...c, b50Group: c.manualGroupOverride ? 'unknown' : c.b50Group, manualGroupOverride: false }))
+  }
+  refreshWebDerived(fresh)
+  map[pid] = fresh
+  fresh.activeProfileId = pid
+  saveBundle(fresh)
+  localStorage.setItem(KEY, JSON.stringify(fresh))
+  return fresh
+}
+
+interface WebAttemptRecord {
+  judgments?: Record<string, Record<string, number | undefined>> | null
+}
+function loadAttempts(): WebAttemptRecord[] {
+  try { return JSON.parse(localStorage.getItem(ATTEMPTS_KEY) || '[]') } catch { return [] }
+}
+
+export function recordAttemptWeb(bundle: Bundle, input: Record<string, unknown>): Bundle {
+  const chartId = String(input.chartId ?? '').trim()
+  if (!chartId) throw new Error('缺少 chartId')
+  const ach = Number(input.achievement1e4)
+  if (!Number.isInteger(ach) || ach < 0 || ach > 1_010_000) throw new Error('achievement1e4 必须为 0..1010000 整数')
+  const next = structuredClone(bundle)
+  const chart = next.charts.find((c) => c.chartId === chartId)
+  if (!chart) throw new Error('谱面不存在')
+  const ts = nowIso()
+  const best = next.scores.filter((s) => s.chartId === chartId).reduce((m, s) => Math.max(m, s.achievement1e4), -1)
+  if (ach > best) {
+    next.scores.unshift({
+      id: id('score'), chartId, title: chart.title, chartType: chart.chartType, difficultyIndex: chart.difficultyIndex,
+      achievement1e4: ach, dxScore: (input.dxScore as number | null | undefined) ?? null,
+      fc: (input.fc as string | null | undefined) ?? null, fs: (input.fs as string | null | undefined) ?? null,
+      reportedRating: null, sourceKind: 'manual', playedAt: (input.playedAt as string | null | undefined) || ts,
+      observedAt: ts, b50Group: chart.b50Group, constantX10: chart.constantX10 ?? null, levelDisplay: chart.levelDisplay ?? null
+    })
+  }
+  refreshWebDerived(next)
+  const hist = next.ratingHistory ? [...next.ratingHistory] : []
+  hist.push({ observedAt: ts, total: next.b50.total, b35: next.b50.oldTotal, b15: next.b50.newTotal })
+  next.ratingHistory = hist
+  try {
+    const arr = loadAttempts()
+    arr.push({ judgments: (input.judgments as WebAttemptRecord['judgments']) ?? null })
+    localStorage.setItem(ATTEMPTS_KEY, JSON.stringify(arr))
+  } catch { /* ignore */ }
+  saveBundle(next)
+  return next
+}
+
+export function importAliasesWeb(bundle: Bundle, payload: unknown): { inserted: number; skipped: number; duplicates: number; bundle: Bundle } {
+  const root = (payload as Record<string, unknown> | null)?.data && typeof (payload as Record<string, unknown>).data === 'object'
+    ? (payload as Record<string, unknown>).data as Record<string, unknown>
+    : payload as Record<string, unknown> | null
+  const list = Array.isArray(payload) ? payload : root?.aliases
+  if (!Array.isArray(list)) throw new Error('别名 JSON 格式不正确：缺少 aliases 数组')
+  const next = structuredClone(bundle)
+  let inserted = 0, skipped = 0, duplicates = 0
+  for (const item of list) {
+    const obj = item as Record<string, unknown> | null
+    if (!obj) continue
+    const ext = String(obj.song_id ?? obj.songId ?? obj.id ?? '').trim()
+    const names: string[] = Array.isArray(obj.aliases) ? (obj.aliases as unknown[]).map(String) : (typeof obj.alias === 'string' ? [obj.alias] : [])
+    const matching = next.charts.filter((c) => c.songId === `lxns_${ext}`)
+    for (const raw of names) {
+      const clean = raw.trim()
+      if (!clean || !ext) { skipped++; continue }
+      if (!matching.length) { skipped++; continue }
+      const first = matching[0]
+      first.aliases = first.aliases ?? []
+      if (first.aliases.includes(clean)) { duplicates++ } else { first.aliases.push(clean); inserted++ }
+    }
+  }
+  saveBundle(next)
+  return { inserted, skipped, duplicates, bundle: next }
+}
+
+export function attemptJudgmentSummaryWeb() {
+  const attempts = loadAttempts()
+  const totalAttempts = attempts.length
+  const types = ['tap', 'hold', 'slide', 'touch', 'break']
+  const fields = ['criticalPerfect', 'perfect', 'great', 'good', 'miss', 'fast', 'late']
+  const noteTypes = types.map((nt) => {
+    const rows = attempts.map((a) => a.judgments?.[nt]).filter((x): x is Record<string, number | undefined> => !!x)
+    const row: Record<string, string | number | null> = { noteType: nt, count: rows.length }
+    for (const f of fields) {
+      const vals = rows.map((r) => r[f]).filter((v): v is number => typeof v === 'number')
+      row[f] = vals.length ? vals.reduce((a, b) => a + b, 0) : null
+    }
+    return row
+  })
+  return { totalAttempts, noteTypes }
 }

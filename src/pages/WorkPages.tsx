@@ -3,14 +3,17 @@ import { APP_VERSION } from '../version'
 import {
   cancelDivingFishOAuth, clearDemo, connectAndSyncDivingFish, disconnectDivingFish, exportBundle,
   getDivingFishStatus, importCatalogData, importRecords, isTauri, refreshLxnsCatalog, reorderGoals as apiReorderGoals,
-  restoreJson, savePngDataUrl, saveTextFile, syncDivingFishScores, syncLxnsScores, updateGoal, updateSettings
+  restoreJson, savePngDataUrl, saveTextFile, syncDivingFishScores, syncLxnsScores, updateGoal, updateSettings,
+  addGoal as apiAddGoalSingle, recordAttempt, importAliasesData, refreshLxnsAliases, attemptJudgmentSummary
 } from '../services/api'
-import type { DivingFishStatus, DivingFishSyncReport } from '../services/api'
+import type { DivingFishStatus, DivingFishSyncReport, JudgmentSummary } from '../services/api'
+import { RecommendBoard } from '../features/recommend/RecommendBoard'
+import { AttemptEvidencePanel } from '../features/evidence/AttemptEvidencePanel'
+import { CardStudioPanel } from '../features/cardStudio/CardStudioPanel'
 import { divingFishStatusLabel, formatDivingFishSyncMessage } from '../services/divingfishReport'
 import { csvToRecords, recordsToCsv } from '../services/csv'
 import {
-  DIFFICULTY_NAMES, formatAchievement, formatConstant, formatDate, gradeName,
-  parseAchievement, singleRating, toLocalDateTimeInput, localDateTimeInputToIso
+  formatAchievement, parseAchievement, toLocalDateTimeInput, localDateTimeInputToIso
 } from '../domain/rating'
 import type { Goal, ImportRecord, ImportReport } from '../domain/types'
 import { Card, DiffBadge, Empty, Histogram, Progress, Scatter, Stat, Tag } from '../components/ui'
@@ -19,6 +22,8 @@ import { DIFF_OPTIONS, type PageProps } from './common'
 export function AnalysisPage({ bundle }: PageProps) {
   const [diff, setDiff] = useState('')
   const [group, setGroup] = useState('')
+  const [jsummary, setJsummary] = useState<JudgmentSummary | null>(null)
+  useEffect(() => { attemptJudgmentSummary().then(setJsummary).catch(() => {}) }, [bundle])
   const scores = useMemo(() => bundle.scores.filter((s) => {
     if (diff && s.difficultyIndex !== Number(diff)) return false
     if (group && s.b50Group !== group) return false
@@ -59,15 +64,25 @@ export function AnalysisPage({ bundle }: PageProps) {
             {byDiff.map((x) => <tr key={x.d}><td><DiffBadge index={x.d} /></td><td className="num">{x.n}</td><td className="num">{x.avg?.toFixed(4)}%</td><td><Progress value={x.n} max={Math.max(...byDiff.map((y) => y.n))} /></td></tr>)}
           </tbody></table></div> : <Empty title="暂无样本" />}
         </Card>
-        <Card title="判定证据状态">
-          <div className="goal-item">
-            <div className="goal-row"><strong>TAP / HOLD / SLIDE / TOUCH / BREAK</strong><Tag>未提供</Tag></div>
-            <p className="hint">当前导入字段只有达成率、DX 分、FC/FS。DX 分不能反推出各 note type 的 Critical Perfect 数；即使知道 BREAK 总数，也不能假设全部 CP。</p>
-          </div>
-          <div className="goal-item">
-            <div className="goal-row"><strong>统计口径</strong><Tag tone="cyan">成绩观察</Tag></div>
-            <p className="hint">本页统计筛选后的所有成绩观察；B50 和模拟器页面则按“每谱面有效 Rating 最佳”去重后计算。</p>
-          </div>
+        <Card title="判定证据状态" extra={<a className="btn small" href="#/import">去逐判定录入</a>}>
+          <p className="hint" style={{ marginTop: 0 }}>
+            逐判定尝试记录 {jsummary?.totalAttempts ?? 0} 次；数据来自「导入管理 → 截图对照与逐判定录入」手填桶。未填写的字段显示 —（SQL NULL），绝不补 0。
+          </p>
+          {jsummary && jsummary.noteTypes.some((n) => n.count > 0) ? (
+            <div className="table-wrap"><table className="data">
+              <thead><tr><th>类型</th><th>桶数</th><th>CP</th><th>Perfect</th><th>Great</th><th>Good</th><th>Miss</th></tr></thead>
+              <tbody>{jsummary.noteTypes.map((n) => (
+                <tr key={n.noteType}><td>{n.noteType.toUpperCase()}</td><td className="num">{n.count}</td>
+                  <td className="num">{n.criticalPerfect ?? '—'}</td><td className="num">{n.perfect ?? '—'}</td><td className="num">{n.great ?? '—'}</td>
+                  <td className="num">{n.good ?? '—'}</td><td className="num">{n.miss ?? '—'}</td></tr>
+              ))}</tbody>
+            </table></div>
+          ) : (
+            <div className="goal-item">
+              <div className="goal-row"><strong>TAP / HOLD / SLIDE / TOUCH / BREAK</strong><Tag>尚未录入逐判定桶</Tag></div>
+              <p className="hint">普通 CSV/JSON 与水鱼/LXNS 成绩只含达成率、DX 分、FC/FS；DX 分不能反推出各 note type 判定，BREAK 也不能假设全部 CP。可在下方点击按钮去导入页对照截图手填。</p>
+            </div>
+          )}
         </Card>
       </div>
     </div>
@@ -98,7 +113,19 @@ export function PlansPage({ bundle, onBundle, notify }: PageProps) {
 
   return (
     <div className="page">
-      <div className="page-head"><div><h2>训练计划</h2><p>顺序通过单事务一次保存；尝试事件单独记录，不覆盖最佳成绩或复盘备注。</p></div></div>
+      <div className="page-head"><div><h2>训练计划</h2><p>顺序通过单事务一次保存；上方支持稳妥 / 挑战 / AP 三模式推荐与 4 / 8 首一键练习清单，尝试事件单独记录不覆盖最佳成绩。</p></div></div>
+      <RecommendBoard
+        charts={bundle.charts}
+        scores={bundle.scores}
+        settings={bundle.settings}
+        onAddGoals={async (goals) => {
+          let latest
+          for (const g of goals) latest = await apiAddGoalSingle(g)
+          if (latest) onBundle(latest)
+          return latest
+        }}
+        onNotify={notify}
+      />
       {!goals.length ? <Empty title="还没有练习目标" action={<a className="btn primary" href="#/library">从曲库选择</a>}>在曲库、推荐或 B50 模拟器中加入目标。</Empty> : (
         <div className="grid" style={{ gap: 12 }}>
           {goals.map((g, i) => (
@@ -333,6 +360,22 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
         </Card>
       </div>
 
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+        <div>
+          <h3 style={{ margin: '6px 0 4px', fontSize: 17 }}>截图对照与逐判定录入（进阶）</h3>
+          <p className="hint" style={{ margin: 0 }}>对照本机结算截图手动填入各 note 类型判定；OCR 未启用，图片不上传服务器，数据库只记录截图文件名与判定值。</p>
+        </div>
+        <AttemptEvidencePanel
+          charts={bundle.charts}
+          onSaveAttempt={async (input) => {
+            const next = await recordAttempt(input)
+            onBundle(next)
+            return next
+          }}
+          onNotify={notify}
+        />
+      </div>
+
       <div className="grid cols-2">
         <Card title="水鱼查分器 OAuth 只读同步">
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 10 }}>
@@ -362,7 +405,7 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
           <div className="actions">
             <button className="btn" disabled={busy === 'catalog'} onClick={async () => {
               setBusy('catalog')
-              try { const r = await refreshLxnsCatalog(); onBundle(r.bundle); notify(`公共曲库已更新：${r.report?.songs ?? 0} 首、${r.report?.charts ?? 0} 个谱面，回填 ${r.report?.reboundScores ?? 0} 条成绩`, 'success') }
+              try { const r = await refreshLxnsCatalog(); onBundle(r.bundle); notify(`公共曲库已更新：${r.report?.songs ?? 0} 首、${r.report?.charts ?? 0} 个谱面，回填 ${r.report?.reboundScores ?? 0} 条成绩${r.via === 'webview-fetch' ? '（经内置浏览器网络回退通道完成）' : ''}`, 'success') }
               catch (e) { notify(String(e), 'error') } finally { setBusy('') }
             }}>在线刷新公共曲库</button>
             <label className="btn">导入本地 LXNS 曲库 JSON<input type="file" accept=".json,application/json" hidden onChange={async (e) => {
@@ -370,6 +413,21 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
               if (!f) return
               setBusy('localCatalog')
               try { const data = JSON.parse(await f.text()); const r = await importCatalogData(data); onBundle(r.bundle); notify(`本地曲库导入完成：${r.report?.songs ?? 0} 首，回填 ${r.report?.reboundScores ?? 0} 条`, 'success') }
+              catch (err) { notify(String(err), 'error') } finally { setBusy('') }
+            }} /></label>
+            <button className="btn" disabled={busy === 'aliasOnline'} onClick={async () => {
+              setBusy('aliasOnline')
+              try {
+                const r = await refreshLxnsAliases()
+                onBundle(r.bundle)
+                notify(`别名刷新完成：新增 ${r.inserted} 条，跳过未映射曲目 ${r.skipped ?? 0} 条${r.via === 'webview-fetch' ? '（内置浏览器通道）' : ''}`, 'success')
+              } catch (err) { notify(String(err), 'error') } finally { setBusy('') }
+            }}>在线刷新曲库别名</button>
+            <label className="btn">导入本地别名 JSON<input type="file" accept=".json,application/json" hidden onChange={async (e) => {
+              const f = e.target.files?.[0]; e.target.value = ''
+              if (!f) return
+              setBusy('aliasLocal')
+              try { const r = await importAliasesData(JSON.parse(await f.text())); onBundle(r.bundle); notify(`本地别名导入完成：新增 ${r.inserted}，未匹配曲目跳过 ${r.skipped ?? 0} 条`, 'success') }
               catch (err) { notify(String(err), 'error') } finally { setBusy('') }
             }} /></label>
             <button className="btn primary" disabled={!token.trim() || busy === 'score'} onClick={async () => {
@@ -432,126 +490,21 @@ function ReportView({ report }: { report: ImportReport }) {
 }
 
 export function CardWorkshopPage({ bundle, notify }: PageProps) {
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const [nickname, setNickname] = useState(bundle.profile?.demo ? 'Demo Player' : bundle.profile?.displayName ?? 'Player')
-  const [anonymous, setAnonymous] = useState(false)
-  const [title, setTitle] = useState('MaimaiLab 成绩记录')
-  const [selectedId, setSelectedId] = useState(bundle.b50.old[0]?.scoreId ?? bundle.scores[0]?.id ?? '')
-  const [template, setTemplate] = useState<'dark' | 'gold' | 'b50'>('dark')
-  const selected = bundle.scores.find((s) => s.id === selectedId)
-
-  useEffect(() => {
-    const canvas = canvasRef.current
-    if (!canvas) return
-    const ctx = canvas.getContext('2d')
-    if (!ctx) return
-    const W = 1080, H = 1350
-    ctx.clearRect(0, 0, W, H)
-    const bg = template === 'gold' ? '#17130b' : '#0c111b'
-    ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H)
-    const grad = ctx.createRadialGradient(180, 120, 20, 180, 120, 620)
-    grad.addColorStop(0, template === 'gold' ? 'rgba(233,189,101,.22)' : 'rgba(91,220,230,.18)')
-    grad.addColorStop(1, 'rgba(0,0,0,0)')
-    ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H)
-
-    ctx.strokeStyle = template === 'gold' ? '#e9bd65' : '#5bdce6'
-    ctx.lineWidth = 10
-    ctx.beginPath(); ctx.arc(105, 105, 48, 0, Math.PI * 2); ctx.stroke()
-    ctx.fillStyle = '#f0f5fa'; ctx.font = '800 34px "Microsoft YaHei", sans-serif'
-    ctx.fillText('MaimaiLab', 175, 100)
-    ctx.fillStyle = '#a7b5c6'; ctx.font = '24px "Microsoft YaHei", sans-serif'
-    ctx.fillText('YOUR RHYTHM, YOUR PROGRESS', 176, 137)
-
-    ctx.fillStyle = '#f0f5fa'
-    ctx.font = '800 58px "Microsoft YaHei", sans-serif'
-    wrapText(ctx, title, 80, 260, 920, 72)
-
-    const displayName = anonymous ? '匿名玩家' : nickname
-    ctx.fillStyle = '#a7b5c6'; ctx.font = '30px "Microsoft YaHei", sans-serif'
-    ctx.fillText(`${displayName} · ${formatDate(new Date().toISOString())}`, 82, 390)
-
-    if (template === 'b50' || !selected) {
-      ctx.fillStyle = template === 'gold' ? '#e9bd65' : '#5bdce6'
-      ctx.font = '900 150px "Segoe UI", sans-serif'
-      ctx.fillText(String(bundle.b50.total || '—'), 80, 590)
-      ctx.fillStyle = '#f0f5fa'; ctx.font = '700 42px "Microsoft YaHei", sans-serif'
-      ctx.fillText(`B35 ${bundle.b50.oldTotal}  +  B15 ${bundle.b50.newTotal}`, 86, 660)
-      const items = [...bundle.b50.old.slice(0, 5), ...bundle.b50.new.slice(0, 3)]
-      items.forEach((it, i) => {
-        const y = 760 + i * 82
-        ctx.fillStyle = '#162133'; roundRect(ctx, 80, y - 48, 920, 64, 16); ctx.fill()
-        ctx.fillStyle = '#f0f5fa'; ctx.font = '600 26px "Microsoft YaHei", sans-serif'
-        ctx.fillText(ellipsis(it.title, 42), 105, y - 7)
-        ctx.fillStyle = '#a7b5c6'; ctx.font = '24px "Segoe UI", sans-serif'
-        ctx.fillText(formatAchievement(it.achievement1e4), 650, y - 7)
-        ctx.fillStyle = template === 'gold' ? '#e9bd65' : '#5bdce6'; ctx.font = '800 28px "Segoe UI", sans-serif'
-        ctx.fillText(String(it.rating), 900, y - 7)
-      })
-    } else {
-      ctx.fillStyle = '#f0f5fa'; ctx.font = '800 64px "Microsoft YaHei", sans-serif'
-      wrapText(ctx, selected.title, 82, 500, 910, 76)
-      ctx.fillStyle = '#a7b5c6'; ctx.font = '34px "Microsoft YaHei", sans-serif'
-      ctx.fillText(`${selected.chartType} · ${DIFFICULTY_NAMES[selected.difficultyIndex]} · 定数 ${formatConstant(selected.constantX10)}`, 86, 650)
-      ctx.fillStyle = template === 'gold' ? '#e9bd65' : '#5bdce6'
-      ctx.font = '900 132px "Segoe UI", sans-serif'
-      ctx.fillText(formatAchievement(selected.achievement1e4), 80, 815)
-      const rating = selected.reportedRating ?? singleRating(selected.constantX10, selected.achievement1e4, selected.fc)
-      ctx.fillStyle = '#f0f5fa'; ctx.font = '800 54px "Segoe UI", sans-serif'
-      ctx.fillText(`Rating ${rating ?? '未知'}  ${gradeName(selected.achievement1e4)}`, 86, 900)
-      if (selected.fc) {
-        ctx.fillStyle = '#e9bd65'; ctx.font = '900 72px "Segoe UI", sans-serif'
-        ctx.fillText(selected.fc, 86, 1010)
-      }
-    }
-
-    ctx.strokeStyle = '#26364f'; ctx.lineWidth = 2
-    ctx.beginPath(); ctx.moveTo(80, 1230); ctx.lineTo(1000, 1230); ctx.stroke()
-    ctx.fillStyle = '#718096'; ctx.font = '24px "Microsoft YaHei", sans-serif'
-    ctx.fillText('MaimaiLab · 本地生成 · 数据来源：手动/CSV/已授权同步', 82, 1280)
-  }, [bundle, nickname, anonymous, title, selectedId, template, selected])
-
   return (
     <div className="page">
-      <div className="page-head"><div><h2>成绩卡工坊</h2><p>离线 Canvas 渲染，不使用官方 Logo 或远程图片；导出内容不含好友码、路径和 Token。</p></div></div>
-      <div className="grid" style={{ gridTemplateColumns: '360px 1fr' }}>
-        <Card title="卡片设置">
-          <div className="grid" style={{ gap: 12 }}>
-            <div className="field"><label>昵称</label><input className="input" value={nickname} disabled={anonymous} onChange={(e) => setNickname(e.target.value)} /></div>
-            <label className="switch-row"><strong>匿名导出</strong><input type="checkbox" checked={anonymous} onChange={(e) => setAnonymous(e.target.checked)} /></label>
-            <div className="field"><label>标题</label><input className="input" value={title} onChange={(e) => setTitle(e.target.value)} /></div>
-            <div className="field"><label>成绩</label><select className="input" value={selectedId} onChange={(e) => setSelectedId(e.target.value)}><option value="">B50 总览</option>{bundle.scores.map((s) => <option key={s.id} value={s.id}>{s.title} · {formatAchievement(s.achievement1e4)}</option>)}</select></div>
-            <div className="actions">{(['dark', 'gold', 'b50'] as const).map((t) => <button key={t} className={`btn small ${template === t ? 'active' : ''}`} onClick={() => setTemplate(t)}>{t === 'dark' ? '极简深色' : t === 'gold' ? '金色成就' : 'B50 总览'}</button>)}</div>
-            <button className="btn primary" onClick={async () => {
-              const canvas = canvasRef.current
-              if (!canvas) return
-              try {
-                const r = await savePngDataUrl(`maimailab-card-${Date.now()}.png`, canvas.toDataURL('image/png'))
-                if (r.saved) notify(r.mode === 'native' ? `PNG 已保存到：${r.path}` : '已请求浏览器下载 PNG', 'success')
-                else notify('已取消导出 PNG', 'info')
-              } catch (e) { notify(String(e), 'error') }
-            }}>导出 1080×1350 PNG</button>
-          </div>
-        </Card>
-        <Card><canvas ref={canvasRef} width={1080} height={1350} className="card-preview" /></Card>
+      <div className="page-head">
+        <div><h2>成绩卡工坊</h2><p>完整 B35 + B15 共 50 首网格、单曲成就卡、竖版/Story/横版三种尺寸与深色/金色双主题；纯本地 Canvas 渲染，不使用官方 Logo 或远程图片。</p></div>
       </div>
+      <CardStudioPanel
+        key={bundle.profile?.id}
+        scores={bundle.scores}
+        b50={bundle.b50}
+        defaultNickname={bundle.profile?.demo ? 'Demo Player' : bundle.profile?.displayName}
+        onSavePng={savePngDataUrl}
+        onNotify={notify}
+      />
     </div>
   )
-}
-
-function wrapText(ctx: CanvasRenderingContext2D, text: string, x: number, y: number, maxWidth: number, lineHeight: number) {
-  let line = ''
-  let yy = y
-  for (const ch of text) {
-    const test = line + ch
-    if (ctx.measureText(test).width > maxWidth && line) {
-      ctx.fillText(line, x, yy); line = ch; yy += lineHeight
-    } else line = test
-  }
-  ctx.fillText(line, x, yy)
-}
-function ellipsis(text: string, max: number) { return text.length > max ? `${text.slice(0, max)}…` : text }
-function roundRect(ctx: CanvasRenderingContext2D, x: number, y: number, w: number, h: number, r: number) {
-  ctx.beginPath(); ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r); ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath()
 }
 
 export function SettingsPage({ bundle, onBundle, notify, onReset }: PageProps & { onReset: () => void }) {

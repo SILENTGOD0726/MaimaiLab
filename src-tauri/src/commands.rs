@@ -1,5 +1,5 @@
 use crate::db;
-use crate::providers::{fetch_lxns_player_scores, fetch_lxns_song_list};
+use crate::providers::{fetch_lxns_alias_list, fetch_lxns_player_scores, fetch_lxns_song_list};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 
@@ -208,12 +208,7 @@ pub async fn save_export_base64(
 }
 
 fn current_profile_id(conn: &rusqlite::Connection) -> Result<String, String> {
-    conn.query_row(
-        "SELECT id FROM profiles ORDER BY demo ASC, updated_at DESC LIMIT 1",
-        [],
-        |r| r.get::<_, String>(0),
-    )
-    .map_err(|e| format!("尚未初始化本地档案: {e}"))
+    db::current_profile_id(conn).map_err(String::from)
 }
 
 async fn choose_save_path(
@@ -327,4 +322,68 @@ Fu"
         let header = decode_base64("iVBORw0KGgo=").unwrap();
         assert_eq!(&header[..4], &[0x89, b'P', b'N', b'G']);
     }
+}
+
+
+#[tauri::command]
+pub fn switch_profile(state: tauri::State<'_, DbState>, profile_id: String) -> Result<Value, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    db::switch_profile(&conn, &profile_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_profile(
+    state: tauri::State<'_, DbState>,
+    display_name: String,
+    server: Option<String>,
+) -> Result<Value, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    db::create_profile(&conn, &display_name, server.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn record_attempt(state: tauri::State<'_, DbState>, attempt: Value) -> Result<Value, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let profile_id = current_profile_id(&conn)?;
+    db::record_attempt(&conn, &profile_id, &attempt).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn import_aliases_data(state: tauri::State<'_, DbState>, payload: Value) -> Result<Value, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mut report = db::import_lxns_aliases(&conn, &payload).map_err(|e| e.to_string())?;
+    report["bundle"] = db::bundle(&conn).map_err(|e| e.to_string())?;
+    Ok(report)
+}
+
+#[tauri::command]
+pub async fn refresh_lxns_aliases(state: tauri::State<'_, DbState>) -> Result<Value, String> {
+    {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        let profile_id = current_profile_id(&conn)?;
+        let allow: i64 = conn
+            .query_row(
+                "SELECT allow_remote_catalog FROM app_settings WHERE profile_id=?1",
+                rusqlite::params![profile_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(1);
+        if allow == 0 {
+            return Err("已在设置中关闭“允许公共曲库联网刷新”；可改用“导入本地别名 JSON”".into());
+        }
+    }
+    let body = fetch_lxns_alias_list().await?;
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mut report = db::import_lxns_aliases(&conn, &body).map_err(|e| e.to_string())?;
+    report["via"] = Value::String("native-http".into());
+    report["bundle"] = db::bundle(&conn).map_err(|e| e.to_string())?;
+    Ok(report)
+}
+
+
+#[tauri::command]
+pub fn attempt_judgment_summary(state: tauri::State<'_, DbState>) -> Result<Value, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let profile_id = current_profile_id(&conn)?;
+    db::judgment_summary(&conn, &profile_id).map_err(|e| e.to_string())
 }

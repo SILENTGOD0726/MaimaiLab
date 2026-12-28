@@ -1,7 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal core permissions for MaimaiLab v0.1.0-preview.",
-  "windows": ["main"],
-  "permissions": ["core:default"]
+  "description": "Minimal core permissions for MaimaiLab v0.2.0-preview.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
 }
