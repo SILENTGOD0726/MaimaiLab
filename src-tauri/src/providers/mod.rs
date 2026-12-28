@@ -61,7 +61,10 @@ fn system_proxy_url() -> Option<String> {
         return None;
     }
     let enable_txt = String::from_utf8_lossy(&enable_out.stdout);
-    if !enable_txt.lines().any(|l| l.contains("ProxyEnable") && (l.contains("0x1") || l.trim_end().ends_with(" 1"))) {
+    if !enable_txt
+        .lines()
+        .any(|l| l.contains("ProxyEnable") && (l.contains("0x1") || l.trim_end().ends_with(" 1")))
+    {
         return None;
     }
     let server_out = std::process::Command::new("reg")
@@ -101,7 +104,8 @@ fn build_client(with_system_proxy: bool, timeout_secs: u64) -> Result<reqwest::C
         .timeout(Duration::from_secs(timeout_secs));
     if with_system_proxy {
         if let Some(purl) = system_proxy_url() {
-            let proxy = reqwest::Proxy::all(&purl).map_err(|e| format!("系统代理地址无效 ({purl}): {e}"))?;
+            let proxy = reqwest::Proxy::all(&purl)
+                .map_err(|e| format!("系统代理地址无效 ({purl}): {e}"))?;
             b = b.proxy(proxy);
         }
     }
@@ -121,7 +125,10 @@ async fn get_public_json(url: &str, label: &str) -> Result<Value, String> {
         .and_then(|r| r.error_for_status());
     match primary_res {
         Ok(resp) => {
-            return resp.json::<Value>().await.map_err(|e| format!("{label} JSON 解析失败: {e}"));
+            return resp
+                .json::<Value>()
+                .await
+                .map_err(|e| format!("{label} JSON 解析失败: {e}"));
         }
         Err(first_err) => {
             let fallback = build_client(!has_sys, 22)?;
@@ -132,10 +139,21 @@ async fn get_public_json(url: &str, label: &str) -> Result<Value, String> {
                 .await
                 .and_then(|r| r.error_for_status());
             match second_res {
-                Ok(resp) => resp.json::<Value>().await.map_err(|e| format!("{label} JSON 解析失败: {e}")),
+                Ok(resp) => resp
+                    .json::<Value>()
+                    .await
+                    .map_err(|e| format!("{label} JSON 解析失败: {e}")),
                 Err(second_err) => {
-                    let first_desc = if has_sys { format!("系统代理通道失败: {first_err:#}") } else { format!("直连通道失败: {first_err:#}") };
-                    let second_desc = if has_sys { format!("直连/环境变量通道失败: {second_err:#}") } else { format!("系统代理通道失败: {second_err:#}") };
+                    let first_desc = if has_sys {
+                        format!("系统代理通道失败: {first_err:#}")
+                    } else {
+                        format!("直连通道失败: {first_err:#}")
+                    };
+                    let second_desc = if has_sys {
+                        format!("直连/环境变量通道失败: {second_err:#}")
+                    } else {
+                        format!("系统代理通道失败: {second_err:#}")
+                    };
                     Err(format!(
                         "{label}在线拉取失败（{first_desc}；{second_desc}）。若本机代理为 TUN/fake-ip 或当前节点故障，可在代理软件中切换节点/规则后重试，或在浏览器打开 {url} 另存为 JSON 后用“导入本地 LXNS 曲库 JSON”导入。"
                     ))
@@ -173,8 +191,12 @@ pub async fn fetch_lxns_player_scores(token: &str) -> Result<Value, String> {
         match res {
             Ok(resp) => {
                 let status = resp.status();
-                if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
-                    return Err(format!("授权失败 HTTP {status}：请检查个人 API Token，程序不会保存它。"));
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    || status == reqwest::StatusCode::FORBIDDEN
+                {
+                    return Err(format!(
+                        "授权失败 HTTP {status}：请检查个人 API Token，程序不会保存它。"
+                    ));
                 }
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     return Err("触发限流 HTTP 429：请稍后重试，本程序默认不自动轮询。".to_string());
@@ -182,9 +204,15 @@ pub async fn fetch_lxns_player_scores(token: &str) -> Result<Value, String> {
                 if !status.is_success() {
                     return Err(format!("个人成绩接口返回 HTTP {status}"));
                 }
-                let body = resp.json::<Value>().await.map_err(|e| format!("个人成绩 JSON 解析失败: {e}"))?;
+                let body = resp
+                    .json::<Value>()
+                    .await
+                    .map_err(|e| format!("个人成绩 JSON 解析失败: {e}"))?;
                 if body.get("success").and_then(Value::as_bool) == Some(false) {
-                    let msg = body.get("message").and_then(Value::as_str).unwrap_or("服务端返回 success=false");
+                    let msg = body
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("服务端返回 success=false");
                     return Err(format!("LXNS 返回错误: {msg}"));
                 }
                 return Ok(body);
@@ -208,16 +236,27 @@ pub fn extract_data(body: &Value) -> Option<&Value> {
     Some(body)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn proxy_server_value_parser_handles_common_forms() {
-        assert_eq!(parse_proxy_server_value("127.0.0.1:7897").as_deref(), Some("http://127.0.0.1:7897"));
-        assert_eq!(parse_proxy_server_value("http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891").as_deref(), Some("http://127.0.0.1:7890"));
-        assert_eq!(parse_proxy_server_value("http://127.0.0.1:8080").as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(
+            parse_proxy_server_value("127.0.0.1:7897").as_deref(),
+            Some("http://127.0.0.1:7897")
+        );
+        assert_eq!(
+            parse_proxy_server_value(
+                "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891"
+            )
+            .as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(
+            parse_proxy_server_value("http://127.0.0.1:8080").as_deref(),
+            Some("http://127.0.0.1:8080")
+        );
         assert_eq!(parse_proxy_server_value("  ").as_deref(), None);
     }
 }

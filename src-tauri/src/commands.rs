@@ -335,9 +335,11 @@ Fu"
     }
 }
 
-
 #[tauri::command]
-pub fn switch_profile(state: tauri::State<'_, DbState>, profile_id: String) -> Result<Value, String> {
+pub fn switch_profile(
+    state: tauri::State<'_, DbState>,
+    profile_id: String,
+) -> Result<Value, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     db::switch_profile(&conn, &profile_id).map_err(|e| e.to_string())
 }
@@ -360,7 +362,10 @@ pub fn record_attempt(state: tauri::State<'_, DbState>, attempt: Value) -> Resul
 }
 
 #[tauri::command]
-pub fn import_aliases_data(state: tauri::State<'_, DbState>, payload: Value) -> Result<Value, String> {
+pub fn import_aliases_data(
+    state: tauri::State<'_, DbState>,
+    payload: Value,
+) -> Result<Value, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let mut report = db::import_lxns_aliases(&conn, &payload).map_err(|e| e.to_string())?;
     report["bundle"] = db::bundle(&conn).map_err(|e| e.to_string())?;
@@ -390,7 +395,6 @@ pub async fn refresh_lxns_aliases(state: tauri::State<'_, DbState>) -> Result<Va
     report["bundle"] = db::bundle(&conn).map_err(|e| e.to_string())?;
     Ok(report)
 }
-
 
 #[tauri::command]
 pub fn attempt_judgment_summary(state: tauri::State<'_, DbState>) -> Result<Value, String> {

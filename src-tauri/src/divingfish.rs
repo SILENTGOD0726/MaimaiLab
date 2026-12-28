@@ -33,7 +33,10 @@ pub struct DivingFishState(pub Arc<DivingFishInner>);
 
 impl DivingFishState {
     pub fn new(db_path: &Path) -> Self {
-        let dir = db_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        let dir = db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
         Self(Arc::new(DivingFishInner {
             token_path: dir.join("divingfish-oauth.json"),
             busy: AtomicBool::new(false),
@@ -91,13 +94,24 @@ fn discover(client: &reqwest::blocking::Client) -> Result<Endpoints, String> {
         .send()
         .map_err(|e| format!("无法连接水鱼授权服务器发现文档（请检查网络、DNS 或代理）: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("读取水鱼 OAuth 发现文档失败：HTTP {}", resp.status().as_u16()));
+        return Err(format!(
+            "读取水鱼 OAuth 发现文档失败：HTTP {}",
+            resp.status().as_u16()
+        ));
     }
-    let doc: Value = resp.json().map_err(|e| format!("水鱼发现文档不是有效 JSON: {e}"))?;
+    let doc: Value = resp
+        .json()
+        .map_err(|e| format!("水鱼发现文档不是有效 JSON: {e}"))?;
     let pick = |key: &str| -> Result<String, String> {
-        let s = doc.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let s = doc
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         if s.is_empty() || !is_trusted_auth_url(&s) {
-            return Err(format!("发现文档返回的 {key} 缺失或不在受信任的 auth.diving-fish.com 主机下"));
+            return Err(format!(
+                "发现文档返回的 {key} 缺失或不在受信任的 auth.diving-fish.com 主机下"
+            ));
         }
         Ok(s)
     };
@@ -115,7 +129,11 @@ fn discover(client: &reqwest::blocking::Client) -> Result<Endpoints, String> {
 }
 
 fn random_hex() -> String {
-    format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple())
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 fn base64url_no_pad(bytes: &[u8]) -> String {
@@ -174,7 +192,10 @@ fn percent_decode(input: &str) -> String {
 }
 
 fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
 }
 
 fn write_html(stream: &mut TcpStream, status: &str, body: &str) {
@@ -192,7 +213,10 @@ fn write_html(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn handle_callback_stream(stream: &mut TcpStream, expected_state: &str) -> Option<Result<String, String>> {
+fn handle_callback_stream(
+    stream: &mut TcpStream,
+    expected_state: &str,
+) -> Option<Result<String, String>> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
     let mut data = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -237,9 +261,22 @@ fn handle_callback_stream(stream: &mut TcpStream, expected_state: &str) -> Optio
         return None;
     }
     if let Some(err) = params.get("error") {
-        let desc = params.get("error_description").map(String::as_str).unwrap_or("");
-        write_html(stream, "水鱼授权未完成", &format!("返回信息：{} {}。你可以关闭此页面，回到 MaimaiLab 重新操作。", html_escape(err), html_escape(desc)));
-        return Some(Err(format!("水鱼授权未完成（{err}）。若是误点拒绝，可重新点击连接。")));
+        let desc = params
+            .get("error_description")
+            .map(String::as_str)
+            .unwrap_or("");
+        write_html(
+            stream,
+            "水鱼授权未完成",
+            &format!(
+                "返回信息：{} {}。你可以关闭此页面，回到 MaimaiLab 重新操作。",
+                html_escape(err),
+                html_escape(desc)
+            ),
+        );
+        return Some(Err(format!(
+            "水鱼授权未完成（{err}）。若是误点拒绝，可重新点击连接。"
+        )));
     }
     match params.get("code").filter(|c| !c.is_empty()) {
         Some(code) => {
@@ -247,7 +284,11 @@ fn handle_callback_stream(stream: &mut TcpStream, expected_state: &str) -> Optio
             Some(Ok(code.clone()))
         }
         None => {
-            write_html(stream, "回调缺少授权码", "回调参数中没有 code。请回到 MaimaiLab 重新发起授权。");
+            write_html(
+                stream,
+                "回调缺少授权码",
+                "回调参数中没有 code。请回到 MaimaiLab 重新发起授权。",
+            );
             Some(Err("水鱼回调缺少 code 参数".into()))
         }
     }
@@ -293,12 +334,21 @@ fn open_authorize_url(url: &str) -> Result<(), String> {
 
 fn format_oauth_error(prefix: &str, status_u16: u16, body: &str) -> String {
     let v: Value = serde_json::from_str(body).unwrap_or_default();
-    let code = v.get("error").and_then(Value::as_str).unwrap_or("").to_string();
-    let desc = v.get("error_description").and_then(Value::as_str)
+    let code = v
+        .get("error")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let desc = v
+        .get("error_description")
+        .and_then(Value::as_str)
         .or_else(|| v.get("message").and_then(Value::as_str))
-        .unwrap_or("").to_string();
+        .unwrap_or("")
+        .to_string();
     let hint = match code.as_str() {
-        "invalid_client" => "公开客户端认证被拒（公开客户端不能携带 client_secret，或应用已被停用）。",
+        "invalid_client" => {
+            "公开客户端认证被拒（公开客户端不能携带 client_secret，或应用已被停用）。"
+        }
         "invalid_grant" => "授权码已过期（60 秒有效）、已被使用，或刷新令牌已失效。",
         "invalid_scope" => "申请的权限超出应用已获批的 scope 范围。",
         "slow_down" => "请求过于频繁，触发授权服务器限流，请稍候 1 分钟再试。",
@@ -306,10 +356,16 @@ fn format_oauth_error(prefix: &str, status_u16: u16, body: &str) -> String {
         _ => "",
     };
     let short_body: String = body.chars().take(240).collect();
-    format!("{prefix}（HTTP {status_u16}）：{code} {desc} {hint} {short_body}").trim().to_string()
+    format!("{prefix}（HTTP {status_u16}）：{code} {desc} {hint} {short_body}")
+        .trim()
+        .to_string()
 }
 
-fn token_post(client: &reqwest::blocking::Client, endpoint: &str, params: &[(&str, &str)]) -> Result<Value, String> {
+fn token_post(
+    client: &reqwest::blocking::Client,
+    endpoint: &str,
+    params: &[(&str, &str)],
+) -> Result<Value, String> {
     let resp = client
         .post(endpoint)
         .form(params)
@@ -318,7 +374,11 @@ fn token_post(client: &reqwest::blocking::Client, endpoint: &str, params: &[(&st
     let status = resp.status();
     let text = resp.text().map_err(|e| format!("读取令牌响应失败: {e}"))?;
     if !status.is_success() {
-        return Err(format_oauth_error("令牌端点返回错误", status.as_u16(), &text));
+        return Err(format_oauth_error(
+            "令牌端点返回错误",
+            status.as_u16(),
+            &text,
+        ));
     }
     serde_json::from_str::<Value>(&text).map_err(|e| format!("令牌端点响应不是有效 JSON: {e}"))
 }
@@ -343,20 +403,42 @@ fn save_token_file(path: &Path, token: &TokenFile) -> Result<(), String> {
     fs::rename(&tmp, path).map_err(|e| format!("原子保存令牌文件失败: {e}"))
 }
 
-fn token_from_value(v: &Value, fallback_refresh: &str, fallback_scope: &str) -> Result<TokenFile, String> {
-    let access_token = v.get("access_token").and_then(Value::as_str).unwrap_or("").to_string();
+fn token_from_value(
+    v: &Value,
+    fallback_refresh: &str,
+    fallback_scope: &str,
+) -> Result<TokenFile, String> {
+    let access_token = v
+        .get("access_token")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     if access_token.is_empty() {
         return Err("令牌响应缺少 access_token".into());
     }
-    let refresh_token = v.get("refresh_token").and_then(Value::as_str)
+    let refresh_token = v
+        .get("refresh_token")
+        .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .unwrap_or(fallback_refresh).to_string();
-    let scope = v.get("scope").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(fallback_scope).to_string();
+        .unwrap_or(fallback_refresh)
+        .to_string();
+    let scope = v
+        .get("scope")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_scope)
+        .to_string();
     if !scope.is_empty() && !scope.split_whitespace().any(|s| s == "prober.records.read") {
         return Err("本次授权范围缺少 prober.records.read 只读成绩权限，未保存令牌。请在授权页勾选成绩读取权限。".into());
     }
-    let expires_in = v.get("expires_in").and_then(Value::as_i64)
-        .or_else(|| v.get("expires_in").and_then(Value::as_f64).map(|f| f as i64))
+    let expires_in = v
+        .get("expires_in")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            v.get("expires_in")
+                .and_then(Value::as_f64)
+                .map(|f| f as i64)
+        })
         .unwrap_or(900)
         .clamp(60, 86400);
     Ok(TokenFile {
@@ -371,8 +453,11 @@ fn token_from_value(v: &Value, fallback_refresh: &str, fallback_scope: &str) -> 
 fn run_oauth(inner: &DivingFishInner) -> Result<Value, String> {
     let client = http_client(20)?;
     let endpoints = discover(&client)?;
-    let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("无法监听 127.0.0.1 随机回环端口: {e}"))?;
-    listener.set_nonblocking(true).map_err(|e| format!("设置回环端口非阻塞失败: {e}"))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .map_err(|e| format!("无法监听 127.0.0.1 随机回环端口: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("设置回环端口非阻塞失败: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}/callback");
     let state_str = random_hex();
@@ -382,7 +467,8 @@ fn run_oauth(inner: &DivingFishInner) -> Result<Value, String> {
 
     let mut auth_url = reqwest::Url::parse(&endpoints.authorization_endpoint)
         .map_err(|e| format!("授权端点 URL 无效: {e}"))?;
-    auth_url.query_pairs_mut()
+    auth_url
+        .query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", DIVINGFISH_CLIENT_ID)
         .append_pair("redirect_uri", &redirect_uri)
@@ -439,8 +525,13 @@ fn run_oauth(inner: &DivingFishInner) -> Result<Value, String> {
                 (tf.access_token.as_str(), "access_token")
             };
             if !tok.is_empty() {
-                let _ = client.post(&endpoints.revocation_endpoint)
-                    .form(&[("token", tok), ("token_type_hint", hint), ("client_id", DIVINGFISH_CLIENT_ID)])
+                let _ = client
+                    .post(&endpoints.revocation_endpoint)
+                    .form(&[
+                        ("token", tok),
+                        ("token_type_hint", hint),
+                        ("client_id", DIVINGFISH_CLIENT_ID),
+                    ])
                     .send();
             }
             return Err("授权已取消，令牌未写入本地（已尝试在服务端撤销本次签发）".into());
@@ -454,7 +545,12 @@ fn run_oauth(inner: &DivingFishInner) -> Result<Value, String> {
     }))
 }
 
-fn refresh_locked(inner: &DivingFishInner, client: &reqwest::blocking::Client, current: &TokenFile, endpoint: &str) -> Result<TokenFile, String> {
+fn refresh_locked(
+    inner: &DivingFishInner,
+    client: &reqwest::blocking::Client,
+    current: &TokenFile,
+    endpoint: &str,
+) -> Result<TokenFile, String> {
     if current.refresh_token.trim().is_empty() {
         return Err("水鱼授权缺少 refresh_token（有效期 30 天），请重新连接授权。".into());
     }
@@ -467,7 +563,9 @@ fn refresh_locked(inner: &DivingFishInner, client: &reqwest::blocking::Client, c
             ("client_id", DIVINGFISH_CLIENT_ID),
         ],
     )
-    .map_err(|e| format!("{e}。若为 refresh_token 过期、撤销或轮换冲突，请重新点击「连接水鱼并同步」。"))?;
+    .map_err(|e| {
+        format!("{e}。若为 refresh_token 过期、撤销或轮换冲突，请重新点击「连接水鱼并同步」。")
+    })?;
     let tf = token_from_value(&value, &current.refresh_token, &current.scope)?;
     save_token_file(&inner.token_path, &tf)?;
     Ok(tf)
@@ -489,8 +587,8 @@ fn ensure_valid_access_token(inner: &DivingFishInner) -> Result<String, String> 
 
 fn refresh_after_401(inner: &DivingFishInner, used_token: &str) -> Result<String, String> {
     let _guard = inner.token_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let tf = load_token_file(&inner.token_path)
-        .ok_or("本地水鱼令牌文件已不存在，请重新连接授权")?;
+    let tf =
+        load_token_file(&inner.token_path).ok_or("本地水鱼令牌文件已不存在，请重新连接授权")?;
     let now_ts = Utc::now().timestamp();
     if tf.access_token != used_token && now_ts + 60 < tf.expires_at {
         return Ok(tf.access_token);
@@ -501,7 +599,10 @@ fn refresh_after_401(inner: &DivingFishInner, used_token: &str) -> Result<String
     Ok(refreshed.access_token)
 }
 
-fn fetch_records_once(client: &reqwest::blocking::Client, token: &str) -> Result<reqwest::blocking::Response, String> {
+fn fetch_records_once(
+    client: &reqwest::blocking::Client,
+    token: &str,
+) -> Result<reqwest::blocking::Response, String> {
     client
         .get(RECORDS_URL)
         .bearer_auth(token)
@@ -511,8 +612,16 @@ fn fetch_records_once(client: &reqwest::blocking::Client, token: &str) -> Result
 
 fn records_error_message(status_u16: u16, text: &str) -> String {
     let v: Value = serde_json::from_str(text).unwrap_or_default();
-    let msg = v.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-    let detail = if msg.is_empty() { text.chars().take(200).collect::<String>() } else { msg };
+    let msg = v
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let detail = if msg.is_empty() {
+        text.chars().take(200).collect::<String>()
+    } else {
+        msg
+    };
     match status_u16 {
         429 => format!("水鱼成绩接口限流或今日配额已达上限，请稍后再试（不要频繁重试）。{detail}"),
         403 => format!("水鱼拒绝读取成绩（HTTP 403）：{detail}。若提示未同意用户协议，请先在浏览器登录水鱼查分器同意用户协议；若提示缺少权限，请重新授权。"),
@@ -530,13 +639,19 @@ fn fetch_records(inner: &DivingFishInner) -> Result<Value, String> {
         resp = fetch_records_once(&client, &token)?;
     }
     let status = resp.status().as_u16();
-    let text = resp.text().map_err(|e| format!("读取水鱼成绩响应失败: {e}"))?;
+    let text = resp
+        .text()
+        .map_err(|e| format!("读取水鱼成绩响应失败: {e}"))?;
     if !(200..300).contains(&status) {
         return Err(records_error_message(status, &text));
     }
-    let value: Value = serde_json::from_str(&text).map_err(|e| format!("水鱼成绩响应不是有效 JSON: {e}"))?;
+    let value: Value =
+        serde_json::from_str(&text).map_err(|e| format!("水鱼成绩响应不是有效 JSON: {e}"))?;
     if value.get("records").and_then(Value::as_array).is_none() {
-        return Err(format!("水鱼成绩响应缺少 records 数组：{}", text.chars().take(200).collect::<String>()));
+        return Err(format!(
+            "水鱼成绩响应缺少 records 数组：{}",
+            text.chars().take(200).collect::<String>()
+        ));
     }
     Ok(value)
 }
@@ -550,8 +665,11 @@ fn status_json(inner: &DivingFishInner) -> Value {
     let now_ts = Utc::now().timestamp();
     let has_token_file = tf.is_some();
     let has_refresh = tf.as_ref().is_some_and(|t| !t.refresh_token.is_empty());
-    let access_valid = tf.as_ref().is_some_and(|t| now_ts + 60 < t.expires_at && !t.access_token.is_empty());
-    let expires_at = tf.as_ref()
+    let access_valid = tf
+        .as_ref()
+        .is_some_and(|t| now_ts + 60 < t.expires_at && !t.access_token.is_empty());
+    let expires_at = tf
+        .as_ref()
         .and_then(|t| DateTime::<Utc>::from_timestamp(t.expires_at, 0))
         .map(|d| d.to_rfc3339());
     json!({
@@ -569,9 +687,7 @@ fn status_json(inner: &DivingFishInner) -> Value {
 }
 
 #[tauri::command]
-pub async fn divingfish_oauth_status(
-    state: State<'_, DivingFishState>,
-) -> Result<Value, String> {
+pub async fn divingfish_oauth_status(state: State<'_, DivingFishState>) -> Result<Value, String> {
     Ok(status_json(&state.0))
 }
 
@@ -580,7 +696,12 @@ pub async fn divingfish_connect_and_sync(
     state: State<'_, DivingFishState>,
     db_state: State<'_, DbState>,
 ) -> Result<Value, String> {
-    if state.0.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if state
+        .0
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return Err("已有水鱼授权或同步任务正在进行中，请勿重复点击。".into());
     }
     let _busy_guard = BusyGuard(&state.0.busy);
@@ -604,7 +725,12 @@ pub async fn divingfish_sync_now(
     state: State<'_, DivingFishState>,
     db_state: State<'_, DbState>,
 ) -> Result<Value, String> {
-    if state.0.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if state
+        .0
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return Err("已有水鱼授权或同步任务正在进行中，请勿重复点击。".into());
     }
     let _busy_guard = BusyGuard(&state.0.busy);
@@ -621,19 +747,20 @@ pub async fn divingfish_sync_now(
 }
 
 #[tauri::command]
-pub async fn divingfish_cancel_oauth(
-    state: State<'_, DivingFishState>,
-) -> Result<Value, String> {
+pub async fn divingfish_cancel_oauth(state: State<'_, DivingFishState>) -> Result<Value, String> {
     state.0.cancel.store(true, Ordering::SeqCst);
     Ok(json!({ "cancelled": true }))
 }
 
 #[tauri::command]
-pub async fn divingfish_disconnect(
-    state: State<'_, DivingFishState>,
-) -> Result<Value, String> {
+pub async fn divingfish_disconnect(state: State<'_, DivingFishState>) -> Result<Value, String> {
     // 与授权/同步共用 busy 互斥，防止“同步刷新刚完成又把新 refresh token 写回磁盘，但 UI 已显示断开”的竞态。
-    if state.0.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if state
+        .0
+        .busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
         return Err("当前有水鱼授权或同步任务正在进行中，请等待完成后再断开（若是授权等待中，可先点击取消授权）。".into());
     }
     let _busy_guard = BusyGuard(&state.0.busy);
@@ -669,8 +796,13 @@ fn perform_disconnect(inner: &DivingFishInner) -> Result<Value, String> {
         if !tok.is_empty() {
             if let Ok(client) = http_client(10) {
                 if let Ok(endpoints) = discover(&client) {
-                    let resp = client.post(&endpoints.revocation_endpoint)
-                        .form(&[("token", tok.as_str()), ("token_type_hint", hint), ("client_id", DIVINGFISH_CLIENT_ID)])
+                    let resp = client
+                        .post(&endpoints.revocation_endpoint)
+                        .form(&[
+                            ("token", tok.as_str()),
+                            ("token_type_hint", hint),
+                            ("client_id", DIVINGFISH_CLIENT_ID),
+                        ])
                         .send();
                     match resp {
                         Ok(r) if r.status().is_success() => {
@@ -697,18 +829,25 @@ mod tests {
 
     #[test]
     fn disconnect_removes_token_and_tmp_files_offline() {
-        let dir = std::env::temp_dir().join(format!("df-disc-test-{}", uuid::Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("df-disc-test-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("divingfish-oauth.json");
         let tf = TokenFile {
-            access_token: "".into(), refresh_token: "".into(), expires_at: 1, scope: "".into(), saved_at: 0,
+            access_token: "".into(),
+            refresh_token: "".into(),
+            expires_at: 1,
+            scope: "".into(),
+            saved_at: 0,
         };
         save_token_file(&path, &tf).unwrap();
         let tmp_path = path.with_extension("json.tmp");
         fs::write(&tmp_path, b"leftover-tmp").unwrap();
         let inner = DivingFishInner {
-            token_path: path.clone(), busy: AtomicBool::new(false),
-            cancel: AtomicBool::new(false), token_lock: Mutex::new(()),
+            token_path: path.clone(),
+            busy: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+            token_lock: Mutex::new(()),
         };
         let res = perform_disconnect(&inner).unwrap();
         assert_eq!(res["disconnected"], true);
@@ -721,8 +860,14 @@ mod tests {
     #[test]
     fn pkce_rfc7636_vector_and_length() {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1g";
-        assert_eq!(pkce_challenge(verifier), "FjxBwVnLJ3ACPrF6UV44eOkiaMtoaDAD9IIAV-4_Fko");
-        assert_eq!(pkce_challenge(""), "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU");
+        assert_eq!(
+            pkce_challenge(verifier),
+            "FjxBwVnLJ3ACPrF6UV44eOkiaMtoaDAD9IIAV-4_Fko"
+        );
+        assert_eq!(
+            pkce_challenge(""),
+            "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+        );
         let random_v = random_hex();
         assert_eq!(random_v.len(), 64);
         assert!(random_v.chars().all(|c| c.is_ascii_hexdigit()));
@@ -739,7 +884,10 @@ mod tests {
 
     #[test]
     fn token_file_roundtrip_and_status_never_leaks_secret() {
-        let dir = std::env::temp_dir().join(format!("ml-df-token-test-{}", uuid::Uuid::new_v4().simple()));
+        let dir = std::env::temp_dir().join(format!(
+            "ml-df-token-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("divingfish-oauth.json");
         let tf = TokenFile {
@@ -753,7 +901,12 @@ mod tests {
         let loaded = load_token_file(&path).unwrap();
         assert_eq!(loaded.access_token, tf.access_token);
         assert_eq!(loaded.refresh_token, tf.refresh_token);
-        let inner = DivingFishInner { token_path: path.clone(), busy: AtomicBool::new(false), cancel: AtomicBool::new(false), token_lock: Mutex::new(()) };
+        let inner = DivingFishInner {
+            token_path: path.clone(),
+            busy: AtomicBool::new(false),
+            cancel: AtomicBool::new(false),
+            token_lock: Mutex::new(()),
+        };
         let status = status_json(&inner);
         assert_eq!(status["connected"], true);
         assert_eq!(status["accessTokenValid"], true);
@@ -763,7 +916,10 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
-    fn send_request_and_handle(request: &str, expected_state: &str) -> (Option<Result<String, String>>, String) {
+    fn send_request_and_handle(
+        request: &str,
+        expected_state: &str,
+    ) -> (Option<Result<String, String>>, String) {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
         let req = request.to_string();
@@ -794,7 +950,10 @@ mod tests {
             "GET /callback?code=evil&state=wrong HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             "good",
         );
-        assert!(bad_state_res.is_none(), "CSRF mismatched state must be ignored, not abort");
+        assert!(
+            bad_state_res.is_none(),
+            "CSRF mismatched state must be ignored, not abort"
+        );
         assert!(bad_state_html.contains("state"));
 
         let (deny_res, _) = send_request_and_handle(
