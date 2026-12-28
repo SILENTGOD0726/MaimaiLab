@@ -1,26 +1,32 @@
 # Rating 与 B50 规则记录
 
-状态：**社区经典规则实现 + 国服当前规则待复核**。  
-实现位置：`src-tauri/src/domain/rating.rs`、`src/domain/rating.ts`。
+更新日期：**2026-12-28（UTC+8）**  
+状态：**公式与版本分组多源核对已实现；AP+1 的入选排序先后存在社区口径差异，默认采用 DXRating 开源实现并在界面明示。**  
+实现位置：`src-tauri/src/domain/rating.rs`、`src/domain/rating.ts`、`src-tauri/src/db.rs`。
 
-## 1. 已核对的公开规则
+## 1. 国服版本坐标（已交叉核对）
+
+- 国服“舞萌DX 2027”（CiRCLE 世代）已于 **2026-12-16** 上线（AWMC 记录与 LXNS 曲库 `release_date` 样本一致）。
+- LXNS `version` 主版本族：`25000 = 舞萌DX 2025`、`25500 = 舞萌DX 2026`、`26000 = 舞萌DX 2027`。
+- `25501…25506` 等是同一主版本下的增量批次：本程序以 `version_family(v) = if v >= 10000 { (v/100)*100 } else { v }` 归入 `25500`，避免把同一版本的后续批次误算成“下一主版本”。
 
 参考来源：
 
-- DXRating Rating 计算器：<https://dxrating.net/zh-hans/rating>（页面访问日期 2026-12-28）
-- CRITLOG《maimai DX Rating 與 DX Score 怎麼算》：<https://critlog.me/maimai/articles/maimai-rating-dx-score>（页面标注 2026-11-07 核对、2026-12-09 更新）
+- LXNS 官方 API 文档与公共曲库：<https://maimai.lxns.net/docs/api/maimai>、<https://maimai.lxns.net/api/v0/maimai/song/list?notes=true>
+- AWMC 规则与 Bot 说明：<https://wiki.awmc.team/guide/bot/advanced>
+- RemyWiki Rating 规则：<https://silentblue.remywiki.com/maimai_DX:Rating>
+- Gamerch Re:MASTER 收录规则脚注：<https://gamerch.com/maimai/533647>
+- DXRating 开源实现（`best50.ts`）：<https://github.com/gekichumai/dxrating>
 
-单曲 Rating 的社区经典公式为：
+注意：DXRating 仓库中 `region-versions.ts` 的国服常量截至核对时仍停在旧版本，不能直接抄作当前国服版本；本程序以 LXNS 当前版本和国服上线信息为准。
+
+## 2. 单曲 Rating 公式与系数
+
+整数精确计算（达成率以 `achievement_1e4` 存储，避免浮点误差）：
 
 ```text
 floor(定数 × min(达成率, 100.5%) × 评级系数) + AP 奖励（若当前规则启用）
 ```
-
-DXRating 页面说明 AP/AP+ 额外加 1；CRITLOG 称该变化来自 CiRCLE 起，并以国际服公开名片核对。**国服上线时间和当前版本规则仍需按国服公告/可靠查分器返回复核。**
-
-## 2. 系数表（整数 ×10 存储）
-
-常规门槛：
 
 | 达成率 | Rank | 系数 |
 |---:|---|---:|
@@ -34,60 +40,43 @@ DXRating 页面说明 AP/AP+ 额外加 1；CRITLOG 称该变化来自 CiRCLE 起
 | ≥90.0000% | AA | 15.2 |
 | ≥80.0000% | A | 13.6 |
 
-精确边界特殊系数（来自 CRITLOG 对社区工具的说明）：
+精确等值边界特殊系数：`100.4999% → 22.2`、`99.9999% → 21.4`、`98.9999% → 20.6`、`96.9999% → 17.6`、`79.9999% → 12.8`。这些边界只比较整数 `achievement_1e4`，不使用浮点 `>=` 近似。
 
-| 精确达成率 | 系数 |
-|---:|---:|
-| 100.4999% | 22.2 |
-| 99.9999% | 21.4 |
-| 98.9999% | 20.6 |
-| 96.9999% | 17.6 |
-| 79.9999% | 12.8 |
+参考：CRITLOG（页面核对日期 2026-11-07、更新 2026-12-09）<https://critlog.me/maimai/articles/maimai-rating-dx-score> 与 DXRating <https://dxrating.net/rating>。
 
-这些是**精确等值边界**，不能用浮点近似后随意匹配。程序以 `achievement_1e4` 整数判断。
+算例（定数 14.7）：100.5000% = 330（AP 未加成基础值），99.5000% = 308；启用 AP+1 时 100.5000% AP 基础 floor 后加 1（例如 330→331 或对应基础值加 1）。注意：例如定数 14.7 下 `95.0000% AP` 为 235，而 `95.0001%` 非 AP 为 234——本程序按有效 Rating 选最佳，因此选前者而不是后者。
 
-## 3. 文档算例
+## 3. CiRCLE 与前 CiRCLE 的 B15 规则
 
-定数 14.7：
+- `auto`（默认）：当设置的游戏主版本族 `>= 26000` 时采用 CiRCLE 模式：当前主版本族与前一主版本族进入 `new`（B15），更早进入 `old`（B35）。国服 2027 即当前族 `26000`、前一主版本族 `25500`。
+- `pre_circle`：只将当前主版本族归入 `new`，AP 加成为 `0`。设置版本为 25500 等较早版本且规则为 `auto` 时也走此模式。
+- `circle`：强制使用双版本族 B15 和 AP+1（供提前切换规则或跨服测试使用）。
+- SD/DX 谱面类型与新旧组无关，绝不按类型猜分组。
 
-- 100.5000%：`floor(14.7 × 1.005 × 22.4) = 330`
-- 100.0000%：`floor(14.7 × 1.000 × 21.6) = 317`
-- 99.5000%：`floor(14.7 × 0.995 × 21.1) = 308`
+### 谱面版本、补谱与排除项
 
-定数 13.7、100.4999%、特殊系数 22.2：结果为 305。
+LXNS 中 `song.version` 是曲目首次出现版本，`diff.version` 是具体谱面首次出现/变更版本：
 
-测试覆盖：`src/domain/rating.test.ts` 与 Rust `rating` 模块单测。
+- 非 Re:MASTER 谱面按谱面自身的 `diff.version` 所属版本族判断新旧。
+- Re:MASTER（难度索引 4）若谱面版本晚于曲目收录版本（后补 Re:MASTER，`origin_version > song_version_id`），按曲目自身收录版本分组（Gamerch 收录脚注口径）。
+- `utage`（宴会场，固定 `level_index=0`）不建普通谱面、不进入 B50。
+- `song.disabled=true` 或 `availability` 为 `disabled/unreleased/excluded`，以及配信日期晚于 UTC+8 当日的谱面排除。文档中配信时点按 UTC+8 当日 07:00 说明；本地日期比较使用保守的 UTC+8 日历日。
+- `locked=true` 仅表示游戏内谱面需要解锁，**不等于玩家没解锁，也不等于 B50 排除**。本程序不排除 `locked` 或 `availability='locked'`。
+- 用户可在曲库详情抽屉手动覆盖单谱面分组，或设回 `auto`。手动覆盖存于 `profile_chart_groups.manual_override=1`，不会被自动重算覆盖；不同 profile 互不污染。
+- `unknown` 分组不进入正式 B50，只计入唯一谱面覆盖提示。
 
-## 4. B35/B15 分组
+## 4. AP/AP+ +1 的“先后”争议（重要边界）
 
-- 旧曲组上限 35，新曲组上限 15；各组独立排序，不足时按真实数量显示，不补假成绩。
-- 同一 `chart_id` 只保留达成率最佳的一条；同达成率按较新的 `played_at`。
-- 宴会场、禁用、未配信和 `b50_group='excluded'` 的谱面不进入排名。
-- `b50_group='unknown'` 的谱面不进入正式 B50 总分，只计入未知分组覆盖提示。
-- **SD/DX 是谱面类型，不是旧曲/新曲分组。** 不能因为 `type=standard/dx` 或歌曲首次版本机械决定 B35/B15。
+来源存在差异，**不能声称官方文档逐字确认了唯一顺序**：
 
-DXRating 2026-12 页面称：新曲为当前版本和前一版本新增谱面；国际服/国服中较晚上线的日服谱面也可能算新曲。该规则不能直接当作所有服务器和所有历史版本的固定规则。本地 `charts.group_rule_version` 与设置中的游戏版本用于后续保存可审计分组依据。
+1. AWMC Wiki 文字表述为“先选 B50，再给入选 AP 加 1”。
+2. RemyWiki 写明 Gen 3.5 / CiRCLE 前一版本仍算新曲且 AP/AP+ +1，但措辞未完全明确先选还是加完再排。
+3. **DXRating 开源代码** `packages/maimai-domain/src/best50.ts` 的 `calculateRatingAward` 将 AP/AP+ `+1` 加在向下取整后的 `ratingAwardValue` 上，随后的 `byRatingDesc` 与去重/排序直接使用这个含加成的值。
 
-## 5. 来源 Rating 与估算 Rating
+本程序默认采用 **DXRating 当前开源口径**：AP+1 已包含在用于同谱面最佳选择和 B35/B15 排序的有效值里。若来源返回 `dx_rating` 已含 AP 奖励，默认“优先来源 Rating”不会重复加 1；若切到 `estimated_first`，则由本地公式统一估算（CiRCLE 规则加 `ap_bonus=1`，pre-CiRCLE 为 0）。水鱼/LXNS 的 `dx_rating` 字段均按该上游已经计算好的单曲值保存，不二次叠加。
 
-- 如果 LXNS/水鱼返回 `dx_rating/rating`，保存为 `rating_reported`，B50 项标记 `reported`。
-- 本地公式结果标记 `estimated`。
-- 两者不一致时显示差额和可能原因：定数版本、AP 奖励、分组、边界系数、服务器版本、来源最佳成绩时间不同。
-- 不通过篡改某一条成绩强行匹配上游总 Rating。
+## 5. 模拟器
 
-## 6. 模拟器
-
-模拟目标时：
-
-1. 找到同一 `chart_id` 的现有最佳成绩并替换目标值，而不是新增重复谱面。
-2. 若该谱面不在当前 B35/B15，则按组未满或超过最低项计算潜在替换。
-3. 重新执行组内排序和截断，输出前后总分、净增、目标单曲 Rating 和被替换名次。
-4. 目标 101.0000% 仍受 100.5000% Rating cap 限制；AP +1 只在 FC 字段或人工确认支持时加入。
-5. 模拟结果不写入 `score_observations`，退出页面不污染真实数据。
-
-## 7. 尚未验证/后续规则
-
-- 国服 2026-12 当前版本的精确版本号、B15 时间窗和晚配信规则。
-- 是否存在新的 AP/AP+ 奖励、版本系数调整或新谱面分类。
-- 水鱼与 LXNS 返回的 `dx_rating` 是否已经包含 AP 奖励，避免重复 +1。
-- Rating 历史快照应在每次同步后写入 `rating_snapshots`，版本规则变化与玩家进步分开记录。
+- 前端 `simulateChart` 只移除目标 `chartId` 的现有候选并推入一条模拟候选，不修改传入数组、不改写其他历史记录，不写数据库。
+- 目标 FC 选择可显式选择“保持最佳记录 FC”“无 FC”“FC”“FC+”“AP”“AP+”，避免把空值与“保持不变”混淆。
+- 桌面设置页与 B50 页当前用前端同构规则即时计算，保证拖动滑条流畅；Rust `rating.rs` 持久化口径与前端共用测试算例，后续可增加独立模拟 Tauri 命令统一入口。

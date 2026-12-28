@@ -1,9 +1,9 @@
 //! Rating calculation primitives.
 //!
-//! The default table is the community-classic table documented for current
-//! international rules in 2026-12. CN version/current rules must be selected in
-//! settings after verification. This module never treats SD/DX chart type as
-//! old/new B50 group.
+//! Ranking/grouping never guesses B50 groups from SD/DX chart type. The default
+//! ruleset follows the DXRating open-source CiRCLE baseline (current and previous
+//! major version in B15, AP/AP+ award +1 after floor). Pre-CiRCLE profiles use a
+//! single-version B15 and zero AP bonus.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +17,7 @@ pub enum B50Group {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RatingRuleset {
     pub id: String,
     pub display_name: String,
@@ -24,6 +25,7 @@ pub struct RatingRuleset {
     pub ap_bonus: i64,
     pub old_limit: usize,
     pub new_limit: usize,
+    pub prefer_reported: bool,
     pub verified: bool,
     pub notes: String,
 }
@@ -31,15 +33,31 @@ pub struct RatingRuleset {
 impl Default for RatingRuleset {
     fn default() -> Self {
         Self {
-            id: "community_classic_2026_12".to_string(),
-            display_name: "社区经典系数 + AP +1（需按国服版本复核）".to_string(),
+            id: "circle_dxrating_baseline".to_string(),
+            display_name: "CiRCLE 基线（DXRating 开源口径）".to_string(),
             cap_achievement_1e4: 1_005_000,
             ap_bonus: 1,
             old_limit: 35,
             new_limit: 15,
-            verified: false,
-            notes: "系数来自 DXRating/CRITLOG 2026-12 公开说明；国服当前版本分组与 AP 规则需在设置中确认。".to_string(),
+            prefer_reported: true,
+            verified: true,
+            notes: "系数与取整参考 DXRating/RatingCalculator 与 RemyWiki；AP/AP+ 在向下取整后 +1，并参与最佳谱面与 B15/B35 排序（DXRating best50.ts 当前实现）。国服 2027 对应 LXNS 主版本 26000，B15 覆盖 25500 与 26000 版本族。".to_string(),
         }
+    }
+}
+
+impl RatingRuleset {
+    pub fn for_settings(ruleset: &str, game_version_id: i64, preference: &str) -> Self {
+        let mut value = Self::default();
+        let pre_circle =
+            ruleset == "pre_circle" || (ruleset != "circle" && game_version_id < 26000);
+        if pre_circle {
+            value.id = "pre_circle_single_new".to_string();
+            value.display_name = "CiRCLE 前规则（单版本 B15、无 AP 加成）".to_string();
+            value.ap_bonus = 0;
+        }
+        value.prefer_reported = preference != "estimated_first";
+        value
     }
 }
 
@@ -187,6 +205,7 @@ pub struct ScoreCandidate {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct B50Item {
     pub group: B50Group,
     pub rank_position: usize,
@@ -203,6 +222,7 @@ pub struct B50Item {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct B50Result {
     pub old: Vec<B50Item>,
     pub new: Vec<B50Item>,
@@ -215,47 +235,62 @@ pub struct B50Result {
     pub coverage: String,
 }
 
+fn effective_rating(c: &ScoreCandidate, ruleset: &RatingRuleset) -> Option<(i64, String)> {
+    let computed = single_rating(c.constant_x10, c.achievement_1e4, c.fc.as_deref(), ruleset);
+    let reported = c.reported_rating.filter(|v| *v > 0);
+    if ruleset.prefer_reported {
+        if let Some(value) = reported {
+            return Some((value, "reported".to_string()));
+        }
+        computed.map(|v| (v, "estimated".to_string()))
+    } else {
+        if let Some(value) = computed {
+            return Some((value, "estimated".to_string()));
+        }
+        reported.map(|v| (v, "reported_fallback".to_string()))
+    }
+}
+
 fn best_per_chart(candidates: Vec<ScoreCandidate>, ruleset: &RatingRuleset) -> Vec<B50Item> {
     use std::collections::HashMap;
-    let mut best: HashMap<String, ScoreCandidate> = HashMap::new();
+    let mut best: HashMap<String, (ScoreCandidate, i64, String)> = HashMap::new();
     for c in candidates {
+        if !matches!(c.group_kind, B50Group::Old | B50Group::New) {
+            continue;
+        }
+        let Some((rating, source)) = effective_rating(&c, ruleset) else {
+            continue;
+        };
         let replace = match best.get(&c.chart_id) {
             None => true,
-            Some(old) => {
-                c.achievement_1e4 > old.achievement_1e4
-                    || (c.achievement_1e4 == old.achievement_1e4
+            Some((old, old_rating, _)) => {
+                rating > *old_rating
+                    || (rating == *old_rating && c.achievement_1e4 > old.achievement_1e4)
+                    || (rating == *old_rating
+                        && c.achievement_1e4 == old.achievement_1e4
                         && c.played_at.as_deref().unwrap_or("")
                             > old.played_at.as_deref().unwrap_or(""))
             }
         };
         if replace {
-            best.insert(c.chart_id.clone(), c);
+            best.insert(c.chart_id.clone(), (c, rating, source));
         }
     }
 
     best.into_values()
-        .filter_map(|c| {
-            let computed =
-                single_rating(c.constant_x10, c.achievement_1e4, c.fc.as_deref(), ruleset);
-            let (rating, source) = match (c.reported_rating, computed) {
-                (Some(reported), _) if reported > 0 => (reported, "reported".to_string()),
-                (_, Some(v)) => (v, "estimated".to_string()),
-                _ => return None,
-            };
-            Some(B50Item {
-                group: c.group_kind,
-                rank_position: 0,
-                score_id: c.score_id,
-                chart_id: c.chart_id,
-                title: c.title,
-                difficulty_index: c.difficulty_index,
-                level_display: c.level_display,
-                constant_x10: c.constant_x10,
-                achievement_1e4: c.achievement_1e4,
-                rating,
-                reported_rating: c.reported_rating,
-                rating_source: source,
-            })
+        .map(|(c, rating, source)| B50Item {
+            group: c.group_kind,
+            rank_position: 0,
+            score_id: c.score_id,
+            chart_id: c.chart_id,
+            title: c.title,
+            difficulty_index: c.difficulty_index,
+            level_display: c.level_display,
+            constant_x10: c.constant_x10,
+            achievement_1e4: c.achievement_1e4,
+            rating,
+            reported_rating: c.reported_rating,
+            rating_source: source,
         })
         .collect()
 }
@@ -277,18 +312,24 @@ fn rank_group(mut items: Vec<B50Item>, group: B50Group, limit: usize) -> (Vec<B5
 }
 
 pub fn select_b50(candidates: Vec<ScoreCandidate>, ruleset: &RatingRuleset) -> B50Result {
-    let unknown_group_count = candidates
-        .iter()
-        .filter(|c| c.group_kind == B50Group::Unknown)
-        .count();
-    let missing_constant_count = candidates
-        .iter()
-        .filter(|c| c.constant_x10.is_none() && c.reported_rating.is_none())
-        .count();
-    let eligible_chart_count = candidates
-        .iter()
-        .filter(|c| matches!(c.group_kind, B50Group::Old | B50Group::New))
-        .count();
+    use std::collections::HashSet;
+    let mut unknown_charts = HashSet::new();
+    let mut eligible_charts = HashSet::new();
+    let mut missing_charts = HashSet::new();
+    for c in &candidates {
+        if c.group_kind == B50Group::Unknown {
+            unknown_charts.insert(c.chart_id.clone());
+        }
+        if matches!(c.group_kind, B50Group::Old | B50Group::New) {
+            eligible_charts.insert(c.chart_id.clone());
+            if effective_rating(c, ruleset).is_none() {
+                missing_charts.insert(c.chart_id.clone());
+            }
+        }
+    }
+    let unknown_group_count = unknown_charts.len();
+    let eligible_chart_count = eligible_charts.len();
+    let missing_constant_count = missing_charts.len();
 
     let all = best_per_chart(candidates, ruleset);
     let old_input: Vec<_> = all
@@ -326,6 +367,7 @@ pub fn select_b50(candidates: Vec<ScoreCandidate>, ruleset: &RatingRuleset) -> B
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SimulationResult {
     pub before_total: i64,
     pub after_total: i64,
@@ -336,8 +378,11 @@ pub struct SimulationResult {
     pub note: String,
 }
 
-/// Simulate one chart target. The candidate list should represent current best
-/// per chart; an existing chart is replaced rather than duplicated.
+/// Simulate one chart target.
+fn now_iso_for_simulation() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
 pub fn simulate_target(
     current: B50Result,
     mut candidates: Vec<ScoreCandidate>,
@@ -346,11 +391,13 @@ pub fn simulate_target(
     target_fc: Option<&str>,
     ruleset: &RatingRuleset,
 ) -> Result<SimulationResult, String> {
-    let base = candidates
+    let best_existing = candidates
         .iter()
-        .find(|c| c.chart_id == chart_id)
-        .cloned()
-        .ok_or_else(|| "未找到目标谱面".to_string())?;
+        .filter(|c| c.chart_id == chart_id)
+        .filter_map(|c| effective_rating(c, ruleset).map(|(r, _)| (c, r)))
+        .max_by_key(|(c, r)| (*r, c.achievement_1e4))
+        .map(|(c, _)| c.clone());
+    let base = best_existing.ok_or_else(|| "未找到具有可计算 Rating 的目标谱面".to_string())?;
     if !matches!(base.group_kind, B50Group::Old | B50Group::New) {
         return Err("该谱面缺少可靠的 B50 分组，不能模拟正式 B50 替换".to_string());
     }
@@ -365,13 +412,13 @@ pub fn simulate_target(
         None => return Err("缺少有效定数，且来源未提供单曲 Rating，无法估算".to_string()),
     };
 
-    if let Some(existing) = candidates.iter_mut().find(|c| c.chart_id == chart_id) {
-        existing.achievement_1e4 = target_achievement_1e4;
-        if target_fc.is_some() {
-            existing.fc = target_fc.map(str::to_string);
-        }
-        existing.reported_rating = None;
-    }
+    candidates.retain(|c| c.chart_id != chart_id);
+    let mut simulated = base.clone();
+    simulated.achievement_1e4 = target_achievement_1e4;
+    simulated.fc = target_fc.map(str::to_string).or_else(|| base.fc.clone());
+    simulated.reported_rating = None;
+    simulated.played_at = Some(now_iso_for_simulation());
+    candidates.push(simulated);
     let next = select_b50(candidates, ruleset);
     let group = base.group_kind;
     let replaced_rank = match group {
@@ -479,6 +526,34 @@ mod tests {
         assert_eq!(result.old[0].chart_id, "dup");
         assert_eq!(result.old[0].rating, 330);
         assert_eq!(result.total, result.old_total + result.new_total);
+    }
+
+    #[test]
+    fn best_chart_choice_prefers_effective_rating_over_achievement() {
+        let r = RatingRuleset::default();
+        let mut ap = candidate("c14_7", B50Group::Old, 950_000, 0);
+        ap.reported_rating = None;
+        ap.constant_x10 = Some(147);
+        ap.fc = Some("AP".into());
+        let mut non_ap = ap.clone();
+        non_ap.achievement_1e4 = 950_001;
+        non_ap.fc = None;
+        assert_eq!(single_rating(Some(147), 950_000, Some("AP"), &r), Some(235));
+        assert_eq!(single_rating(Some(147), 950_001, None, &r), Some(234));
+        let result = select_b50(vec![non_ap, ap], &r);
+        assert_eq!(result.old.len(), 1);
+        assert_eq!(result.old[0].achievement_1e4, 950_000);
+        assert_eq!(result.eligible_chart_count, 1);
+
+        let mut reported_low = candidate("c_report", B50Group::Old, 990_000, 200);
+        reported_low.constant_x10 = Some(130); // estimated ~209, but reported=200 is selected first by default
+        let pref_default = select_b50(vec![reported_low.clone()], &r);
+        assert_eq!(pref_default.old[0].rating, 200);
+        let est_first = select_b50(
+            vec![reported_low],
+            &RatingRuleset::for_settings("auto", 26000, "estimated_first"),
+        );
+        assert!(est_first.old[0].rating > 200);
     }
 
     #[test]

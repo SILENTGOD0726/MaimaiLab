@@ -60,3 +60,41 @@ describe('rating precision', () => {
     expect(result.targetRating).toBe(330)
   })
 })
+
+
+describe('regression cases for B50 selection, simulation and local datetime', () => {
+  it('selects best chart by effective rating instead of raw achievement', () => {
+    // 14.7 @ 95.0000 AP -> 235; 14.7 @ 95.0001 non-AP -> 234
+    const rows = [
+      score({ id: 'ap', chartId: 'same', constantX10: 147, achievement1e4: 950000, fc: 'AP' }),
+      score({ id: 'nonap', chartId: 'same', constantX10: 147, achievement1e4: 950001, fc: null }),
+    ]
+    const b50 = selectB50(rows, 35, 15, { apBonus: 1, preferReported: true })
+    expect(b50.old[0].scoreId).toBe('ap')
+    expect(b50.eligibleChartCount).toBe(1)
+  })
+
+  it('simulation replaces only current best candidate logically and supports clearing FC', () => {
+    const rows = [
+      score({ id: 'h1', chartId: 'a', achievement1e4: 990000, constantX10: 147, fc: 'AP' }),
+      score({ id: 'h2', chartId: 'a', achievement1e4: 970000, constantX10: 147, fc: null }),
+      score({ id: 'b', chartId: 'b', achievement1e4: 1000000, constantX10: 145, b50Group: 'new' }),
+    ]
+    const original = structuredClone(rows)
+    const res = simulateChart(rows, 'a', 1_005_000, null, { apBonus: 1 })
+    expect(res.targetRating).toBe(330) // AP+1 cleared; 14.7 @ 100.5% base = 330
+    expect(rows).toEqual(original)
+  })
+
+  it('uses pre_circle zero AP bonus from settings', () => {
+    const rows = [score({ fc: 'AP+', achievement1e4: 1_005_000, constantX10: 147 })]
+    expect(singleRating(147, 1_005_000, 'AP+', 0)).toBe(330)
+    expect(selectB50(rows, 35, 15, { apBonus: 0 }).old[0].rating).toBe(330)
+  })
+
+  it('local datetime input roundtrips through UTC ISO without clock shift', async () => {
+    const { toLocalDateTimeInput, localDateTimeInputToIso } = await import('./rating')
+    const original = '2026-12-28T20:15'
+    expect(toLocalDateTimeInput(localDateTimeInputToIso(original))).toBe(original)
+  })
+})

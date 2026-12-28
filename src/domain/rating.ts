@@ -1,4 +1,4 @@
-import type { B50Item, B50Result, GroupKind, ScoreRow } from './types'
+import type { B50Item, B50Result, GroupKind, ScoreRow, Settings } from './types'
 
 export const DIFFICULTY_NAMES = ['BASIC', 'ADVANCED', 'EXPERT', 'MASTER', 'Re:MASTER']
 export const DIFFICULTY_COLORS = ['#58c978', '#e9c84f', '#ef6461', '#ac8ef5', '#e8e4f5']
@@ -8,12 +8,12 @@ export function parseAchievement(input: string | number): number {
     if (!Number.isFinite(input) || input < 0 || input > 101) throw new Error('达成率超出 0–101%')
     return Math.round(input * 10000)
   }
-  const raw = input.trim().replace(/%$/, '')
+  const raw = String(input).trim().replace(/%$/, '')
   if (!raw) throw new Error('达成率为空')
   const match = /^(\d+)(?:\.(\d+))?$/.exec(raw)
   if (!match) throw new Error(`无法解析达成率: ${input}`)
-  const frac = (match[2] ?? '').padEnd(4, '0')
   if ((match[2] ?? '').length > 4) throw new Error('达成率小数位超过 4 位')
+  const frac = (match[2] ?? '').padEnd(4, '0')
   const value = Number(match[1]) * 10000 + Number(frac || '0')
   if (value > 1_010_000) throw new Error('达成率超过 101.0000%')
   return value
@@ -71,34 +71,56 @@ export function singleRating(
   return base + (apBonus > 0 && isAp(fc) ? apBonus : 0)
 }
 
-function bestPerChart(scores: ScoreRow[]): B50Item[] {
-  const map = new Map<string, ScoreRow>()
+export interface B50CalcOptions {
+  apBonus?: number
+  preferReported?: boolean
+}
+
+export function b50OptionsFromSettings(settings?: Partial<Settings> | null): B50CalcOptions {
+  const version = settings?.gameVersionId ?? 26000
+  const ruleset = settings?.ruleset ?? 'auto'
+  const circle = ruleset === 'circle' || (ruleset !== 'pre_circle' && version >= 26000)
+  return { apBonus: circle ? 1 : 0, preferReported: settings?.ratingSourcePreference !== 'estimated_first' }
+}
+
+function effectiveScoreRating(s: ScoreRow, options: B50CalcOptions) {
+  const apBonus = options.apBonus ?? 1
+  const preferReported = options.preferReported ?? true
+  const estimated = singleRating(s.constantX10, s.achievement1e4, s.fc, apBonus)
+  const reported = s.reportedRating && s.reportedRating > 0 ? s.reportedRating : undefined
+  if (preferReported && reported !== undefined) return { rating: reported, source: 'reported' }
+  if (!preferReported && estimated !== null) return { rating: estimated, source: 'estimated' }
+  if (reported !== undefined) return { rating: reported, source: 'reported' }
+  return estimated !== null ? { rating: estimated, source: 'estimated' } : { rating: 0, source: 'estimated' }
+}
+
+export function bestPerChart(scores: ScoreRow[], options: B50CalcOptions = {}): B50Item[] {
+  const map = new Map<string, { item: B50Item; tie: string }>()
   for (const s of scores) {
-    if (!s.chartId) continue
-    const old = map.get(s.chartId)
-    if (!old || s.achievement1e4 > old.achievement1e4 ||
-      (s.achievement1e4 === old.achievement1e4 && (s.playedAt ?? '') > (old.playedAt ?? ''))) {
-      map.set(s.chartId, s)
-    }
-  }
-  return [...map.values()].map((s) => {
-    const estimated = singleRating(s.constantX10, s.achievement1e4, s.fc)
-    const rating = s.reportedRating && s.reportedRating > 0 ? s.reportedRating : estimated
-    return {
-      group: (s.b50Group as GroupKind) ?? 'unknown',
+    if (s.b50Group !== 'old' && s.b50Group !== 'new') continue
+    const key = s.chartId || `${s.title}|${s.chartType}|${s.difficultyIndex}`
+    const eff = effectiveScoreRating(s, options)
+    const item: B50Item = {
+      group: s.b50Group as GroupKind,
       rankPosition: 0,
       scoreId: s.id,
-      chartId: s.chartId!,
+      chartId: s.chartId || key,
       title: s.title,
       difficultyIndex: s.difficultyIndex,
       levelDisplay: s.levelDisplay,
       constantX10: s.constantX10,
       achievement1e4: s.achievement1e4,
-      rating: rating ?? 0,
+      rating: eff.rating,
       reportedRating: s.reportedRating,
-      ratingSource: s.reportedRating ? 'reported' : 'estimated'
-    } as B50Item
-  }).filter((x) => x.rating > 0)
+      ratingSource: eff.source,
+    }
+    const tie = `${s.achievement1e4}|${s.playedAt ?? ''}`
+    const prev = map.get(key)
+    if (!prev || item.rating > prev.item.rating || (item.rating === prev.item.rating && tie > prev.tie)) {
+      map.set(key, { item, tie })
+    }
+  }
+  return [...map.values()].map((x) => x.item).filter((x) => x.rating > 0)
 }
 
 function rank(items: B50Item[], group: GroupKind, limit: number) {
@@ -113,41 +135,54 @@ function rank(items: B50Item[], group: GroupKind, limit: number) {
   return { items: sorted, total: sorted.reduce((sum, i) => sum + i.rating, 0) }
 }
 
-export function selectB50(scores: ScoreRow[], oldLimit = 35, newLimit = 15): B50Result {
-  const all = bestPerChart(scores)
+export function selectB50(scores: ScoreRow[], oldLimit = 35, newLimit = 15, options: B50CalcOptions = {}): B50Result {
+  const all = bestPerChart(scores, options)
   const old = rank(all, 'old', oldLimit)
   const next = rank(all, 'new', newLimit)
-  const unknown = scores.filter((s) => s.b50Group === 'unknown').length
-  const missing = scores.filter((s) => !s.constantX10 && !s.reportedRating).length
-  const eligible = scores.filter((s) => s.b50Group === 'old' || s.b50Group === 'new').length
+  const unknownKeys = new Set(scores.filter((s) => s.b50Group === 'unknown').map((s) => s.chartId || `${s.title}|${s.chartType}|${s.difficultyIndex}`))
+  const missingKeys = new Set(scores.filter((s) => !s.constantX10 && !s.reportedRating).map((s) => s.chartId || `${s.title}|${s.chartType}|${s.difficultyIndex}`))
+  const eligibleKeys = new Set(scores.filter((s) => s.b50Group === 'old' || s.b50Group === 'new').map((s) => s.chartId))
+  const unknown = unknownKeys.size
+  const missing = missingKeys.size
   return {
     old: old.items,
     new: next.items,
     oldTotal: old.total,
     newTotal: next.total,
     total: old.total + next.total,
-    eligibleChartCount: eligible,
+    eligibleChartCount: eligibleKeys.size,
     unknownGroupCount: unknown,
     missingConstantCount: missing,
     coverage: old.items.length < oldLimit || next.items.length < newLimit ? 'partial' : unknown || missing ? 'estimated_with_gaps' : 'complete_estimate'
   }
 }
 
+export function selectB50ForSettings(scores: ScoreRow[], settings?: Partial<Settings> | null): B50Result {
+  return selectB50(scores, 35, 15, b50OptionsFromSettings(settings))
+}
+
 export function simulateChart(
   scores: ScoreRow[],
   chartId: string,
   targetAchievement1e4: number,
-  targetFc?: string | null
+  targetFc?: string | null,
+  options: B50CalcOptions = {}
 ): { before: number; after: number; delta: number; targetRating: number | null } {
-  const before = selectB50(scores).total
-  const nextScores = scores.map((s) =>
-    s.chartId === chartId
-      ? { ...s, achievement1e4: targetAchievement1e4, fc: targetFc ?? s.fc, reportedRating: null }
-      : s
-  )
-  const target = scores.find((s) => s.chartId === chartId)
-  const targetRating = singleRating(target?.constantX10, targetAchievement1e4, targetFc ?? target?.fc)
-  const after = selectB50(nextScores).total
+  const before = selectB50(scores, 35, 15, options).total
+  const candidates = scores.filter((s) => s.chartId === chartId)
+  const best = candidates.map((s) => ({ s, r: effectiveScoreRating(s, options).rating }))
+    .sort((a, b) => b.r - a.r || b.s.achievement1e4 - a.s.achievement1e4 || (b.s.playedAt ?? '').localeCompare(a.s.playedAt ?? ''))[0]?.s
+  if (!best) return { before, after: before, delta: 0, targetRating: null }
+  const simulated: ScoreRow = {
+    ...best,
+    id: `sim_${chartId}`,
+    achievement1e4: targetAchievement1e4,
+    fc: targetFc === undefined ? best.fc : targetFc,
+    reportedRating: null,
+  }
+  const nextScores = [...scores.filter((s) => s.chartId !== chartId), simulated]
+  const after = selectB50(nextScores, 35, 15, options).total
+  const targetRating = singleRating(best.constantX10, targetAchievement1e4, simulated.fc, options.apBonus ?? 1)
   return { before, after, delta: after - before, targetRating }
 }
 
@@ -174,6 +209,20 @@ export function formatDate(value?: string | null): string {
   const d = new Date(value)
   if (Number.isNaN(d.getTime())) return value.slice(0, 16).replace('T', ' ')
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
+export function toLocalDateTimeInput(iso?: string | null): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return iso.slice(0, 16)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+export function localDateTimeInputToIso(value: string): string {
+  if (!value) return ''
+  const d = new Date(value)
+  return Number.isNaN(d.getTime()) ? value : d.toISOString()
 }
 
 export function downloadText(filename: string, text: string, type = 'application/json') {

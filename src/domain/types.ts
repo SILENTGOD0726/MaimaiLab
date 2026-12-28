@@ -12,6 +12,7 @@ export interface Settings {
   theme: 'dark' | 'light'
   server: string
   gameVersion?: string | null
+  gameVersionId?: number
   ruleset: string
   ratingSourcePreference: string
   allowRemoteCatalog: boolean
@@ -38,6 +39,9 @@ export interface ChartRow {
   break?: number | null
   b50Group: GroupKind | string
   availability: string
+  originVersion?: number | null
+  songVersionId?: number | null
+  manualGroupOverride?: boolean
   noteDesigner?: string | null
 }
 
@@ -73,6 +77,8 @@ export interface Goal {
   tags?: string | null
   notes?: string | null
   updatedAt: string
+  attemptCount?: number
+  lastAttempt1e4?: number | null
 }
 
 export interface B50Item {
@@ -135,13 +141,15 @@ export interface ImportRecord {
   chart_type?: string
   difficulty_index?: number
   difficulty?: string
-  achievement?: string
+  achievement?: string | number
   achievement_1e4?: number
   played_at?: string
   dx_score?: number
-  fc?: string
-  fs?: string
+  fc?: string | null
+  fs?: string | null
+  rating_reported?: number
   source_kind?: string
+  [key: string]: unknown
 }
 
 export interface ImportReport {
@@ -149,4 +157,18 @@ export interface ImportReport {
   duplicates: number
   unresolvedCharts: number
   errors: Array<{ row: number; message: string }>
+  restoredGoals?: number
+  restoredSettings?: boolean
+}
+
+export interface BackupDocument {
+  format?: string
+  schemaVersion?: number
+  exportedAt?: string
+  anonymized?: boolean
+  scores: Array<Record<string, unknown>>
+  goals?: Array<Record<string, unknown>>
+  settings?: Partial<Settings>
+  profile?: { displayName?: string | null; server?: string }
+  [key: string]: unknown
 }

@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
 );
 
-CREATE TABLE profiles (
+CREATE TABLE IF NOT EXISTS profiles (
   id TEXT PRIMARY KEY,
   display_name TEXT NOT NULL,
   server TEXT NOT NULL DEFAULT 'CN',
@@ -16,14 +16,14 @@ CREATE TABLE profiles (
   updated_at TEXT NOT NULL
 );
 
-CREATE TABLE providers (
+CREATE TABLE IF NOT EXISTS providers (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
   config_schema_version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE provider_accounts (
+CREATE TABLE IF NOT EXISTS provider_accounts (
   id TEXT PRIMARY KEY,
   profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
   provider_id TEXT NOT NULL REFERENCES providers(id),
@@ -35,7 +35,7 @@ CREATE TABLE provider_accounts (
   UNIQUE(profile_id, provider_id, external_account_ref)
 );
 
-CREATE TABLE catalog_snapshots (
+CREATE TABLE IF NOT EXISTS catalog_snapshots (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
   server TEXT NOT NULL,
@@ -48,7 +48,7 @@ CREATE TABLE catalog_snapshots (
   raw_path TEXT
 );
 
-CREATE TABLE songs (
+CREATE TABLE IF NOT EXISTS songs (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
   normalized_title TEXT NOT NULL,
@@ -60,19 +60,19 @@ CREATE TABLE songs (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
-CREATE INDEX idx_songs_title ON songs(title);
-CREATE INDEX idx_songs_normalized_title ON songs(normalized_title);
+CREATE INDEX IF NOT EXISTS idx_songs_title ON songs(title);
+CREATE INDEX IF NOT EXISTS idx_songs_normalized_title ON songs(normalized_title);
 
-CREATE TABLE song_external_ids (
+CREATE TABLE IF NOT EXISTS song_external_ids (
   provider TEXT NOT NULL,
   external_id TEXT NOT NULL,
   song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
   created_at TEXT NOT NULL,
   PRIMARY KEY(provider, external_id)
 );
-CREATE INDEX idx_song_external_song ON song_external_ids(song_id);
+CREATE INDEX IF NOT EXISTS idx_song_external_song ON song_external_ids(song_id);
 
-CREATE TABLE charts (
+CREATE TABLE IF NOT EXISTS charts (
   id TEXT PRIMARY KEY,
   song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
   server TEXT NOT NULL DEFAULT 'CN',
@@ -88,10 +88,10 @@ CREATE TABLE charts (
   updated_at TEXT NOT NULL,
   UNIQUE(song_id, server, chart_type, difficulty_index, chart_variant)
 );
-CREATE INDEX idx_charts_song ON charts(song_id);
-CREATE INDEX idx_charts_group ON charts(b50_group, availability);
+CREATE INDEX IF NOT EXISTS idx_charts_song ON charts(song_id);
+CREATE INDEX IF NOT EXISTS idx_charts_group ON charts(b50_group, availability);
 
-CREATE TABLE chart_revisions (
+CREATE TABLE IF NOT EXISTS chart_revisions (
   id TEXT PRIMARY KEY,
   chart_id TEXT NOT NULL REFERENCES charts(id) ON DELETE CASCADE,
   snapshot_id TEXT REFERENCES catalog_snapshots(id),
@@ -109,9 +109,9 @@ CREATE TABLE chart_revisions (
   valid_to TEXT,
   created_at TEXT NOT NULL
 );
-CREATE INDEX idx_chart_revisions_chart ON chart_revisions(chart_id, valid_from);
+CREATE INDEX IF NOT EXISTS idx_chart_revisions_chart ON chart_revisions(chart_id, valid_from);
 
-CREATE TABLE aliases (
+CREATE TABLE IF NOT EXISTS aliases (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   provider TEXT,
   song_id TEXT NOT NULL REFERENCES songs(id) ON DELETE CASCADE,
@@ -120,9 +120,9 @@ CREATE TABLE aliases (
   created_at TEXT NOT NULL,
   UNIQUE(provider, song_id, normalized_alias)
 );
-CREATE INDEX idx_aliases_normalized ON aliases(normalized_alias);
+CREATE INDEX IF NOT EXISTS idx_aliases_normalized ON aliases(normalized_alias);
 
-CREATE TABLE chart_mappings (
+CREATE TABLE IF NOT EXISTS chart_mappings (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
   source_chart_id TEXT NOT NULL,
@@ -136,7 +136,7 @@ CREATE TABLE chart_mappings (
   UNIQUE(provider, source_chart_id)
 );
 
-CREATE TABLE score_observations (
+CREATE TABLE IF NOT EXISTS score_observations (
   id TEXT PRIMARY KEY,
   profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
   provider_account_id TEXT REFERENCES provider_accounts(id) ON DELETE SET NULL,
@@ -163,14 +163,14 @@ CREATE TABLE score_observations (
   updated_at TEXT NOT NULL,
   UNIQUE(profile_id, source_hash)
 );
-CREATE INDEX idx_scores_profile_chart_time
+CREATE INDEX IF NOT EXISTS idx_scores_profile_chart_time
   ON score_observations(profile_id, chart_id, observed_at DESC);
-CREATE INDEX idx_scores_profile_played
+CREATE INDEX IF NOT EXISTS idx_scores_profile_played
   ON score_observations(profile_id, played_at DESC);
-CREATE INDEX idx_scores_external_event
+CREATE INDEX IF NOT EXISTS idx_scores_external_event
   ON score_observations(profile_id, external_event_id);
 
-CREATE TABLE play_sessions (
+CREATE TABLE IF NOT EXISTS play_sessions (
   id TEXT PRIMARY KEY,
   profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
   started_at TEXT NOT NULL,
@@ -180,7 +180,7 @@ CREATE TABLE play_sessions (
   created_at TEXT NOT NULL
 );
 
-CREATE TABLE play_attempts (
+CREATE TABLE IF NOT EXISTS play_attempts (
   id TEXT PRIMARY KEY,
   session_id TEXT REFERENCES play_sessions(id) ON DELETE CASCADE,
   profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
@@ -192,9 +192,9 @@ CREATE TABLE play_attempts (
   notes TEXT,
   created_at TEXT NOT NULL
 );
-CREATE INDEX idx_attempts_profile_time ON play_attempts(profile_id, played_at DESC);
+CREATE INDEX IF NOT EXISTS idx_attempts_profile_time ON play_attempts(profile_id, played_at DESC);
 
-CREATE TABLE judgments (
+CREATE TABLE IF NOT EXISTS judgments (
   id TEXT PRIMARY KEY,
   attempt_id TEXT NOT NULL REFERENCES play_attempts(id) ON DELETE CASCADE,
   note_type TEXT NOT NULL CHECK(note_type IN ('total','tap','hold','slide','touch','break')),
@@ -211,7 +211,7 @@ CREATE TABLE judgments (
   UNIQUE(attempt_id, note_type)
 );
 
-CREATE TABLE evidence_files (
+CREATE TABLE IF NOT EXISTS evidence_files (
   id TEXT PRIMARY KEY,
   hash TEXT NOT NULL UNIQUE,
   local_path TEXT NOT NULL,
@@ -221,7 +221,7 @@ CREATE TABLE evidence_files (
   kind TEXT NOT NULL DEFAULT 'screenshot'
 );
 
-CREATE TABLE sync_runs (
+CREATE TABLE IF NOT EXISTS sync_runs (
   id TEXT PRIMARY KEY,
   account_id TEXT REFERENCES provider_accounts(id) ON DELETE SET NULL,
   started_at TEXT NOT NULL,
@@ -236,7 +236,7 @@ CREATE TABLE sync_runs (
   message TEXT
 );
 
-CREATE TABLE rating_snapshots (
+CREATE TABLE IF NOT EXISTS rating_snapshots (
   id TEXT PRIMARY KEY,
   profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
   observed_at TEXT NOT NULL,
@@ -250,9 +250,9 @@ CREATE TABLE rating_snapshots (
   notes TEXT,
   created_at TEXT NOT NULL
 );
-CREATE INDEX idx_rating_snapshots_profile_time ON rating_snapshots(profile_id, observed_at);
+CREATE INDEX IF NOT EXISTS idx_rating_snapshots_profile_time ON rating_snapshots(profile_id, observed_at);
 
-CREATE TABLE b50_items (
+CREATE TABLE IF NOT EXISTS b50_items (
   id TEXT PRIMARY KEY,
   snapshot_id TEXT NOT NULL REFERENCES rating_snapshots(id) ON DELETE CASCADE,
   group_kind TEXT NOT NULL CHECK(group_kind IN ('old','new')),
@@ -265,7 +265,7 @@ CREATE TABLE b50_items (
   UNIQUE(snapshot_id, group_kind, rank_position)
 );
 
-CREATE TABLE practice_goals (
+CREATE TABLE IF NOT EXISTS practice_goals (
   id TEXT PRIMARY KEY,
   profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
   chart_id TEXT REFERENCES charts(id) ON DELETE SET NULL,
@@ -281,9 +281,9 @@ CREATE TABLE practice_goals (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
-CREATE INDEX idx_goals_profile_status_order ON practice_goals(profile_id, status, sort_order);
+CREATE INDEX IF NOT EXISTS idx_goals_profile_status_order ON practice_goals(profile_id, status, sort_order);
 
-CREATE TABLE practice_events (
+CREATE TABLE IF NOT EXISTS practice_events (
   id TEXT PRIMARY KEY,
   goal_id TEXT NOT NULL REFERENCES practice_goals(id) ON DELETE CASCADE,
   profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
@@ -292,9 +292,9 @@ CREATE TABLE practice_events (
   note TEXT,
   created_at TEXT NOT NULL
 );
-CREATE INDEX idx_practice_events_goal_time ON practice_events(goal_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_practice_events_goal_time ON practice_events(goal_id, created_at);
 
-CREATE TABLE app_settings (
+CREATE TABLE IF NOT EXISTS app_settings (
   profile_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
   theme TEXT NOT NULL DEFAULT 'dark',
   server TEXT NOT NULL DEFAULT 'CN',

@@ -1,5 +1,5 @@
 use crate::domain::rating::{select_b50, B50Group, RatingRuleset, ScoreCandidate};
-use crate::import_export::parse::{normalize_title, ScoreInput};
+use crate::import_export::parse::{normalize_fc, normalize_fs, normalize_title, ScoreInput};
 use crate::providers::extract_data;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -9,6 +9,7 @@ use std::path::Path;
 use uuid::Uuid;
 
 const MIGRATION_0001: &str = include_str!("../migrations/0001_init.sql");
+const MIGRATION_0002: &str = include_str!("../migrations/0002_reliable_sync_and_groups.sql");
 
 pub fn now() -> String {
     Utc::now().to_rfc3339()
@@ -68,18 +69,105 @@ pub fn open_database(path: &Path) -> DbResult<Connection> {
         .map_err(|e| format!("启用 WAL 失败: {e}"))?;
     conn.pragma_update(None, "busy_timeout", 5000)
         .map_err(|e| format!("设置 busy_timeout 失败: {e}"))?;
+    backup_before_pending_migration(&conn, path)?;
     migrate(&conn)?;
+    recompute_all_groups(&conn)?;
     Ok(conn)
 }
 
+fn backup_before_pending_migration(conn: &Connection, db_path: &Path) -> DbResult<()> {
+    let has_profiles: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='profiles'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if has_profiles == 0 {
+        return Ok(());
+    }
+    let has_migrations: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let already_v2: bool = if has_migrations > 0 {
+        conn.query_row(
+            "SELECT COUNT(*) FROM schema_migrations WHERE version >= 2",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .map(|n| n > 0)
+        .map_err(|e| e.to_string())?
+    } else {
+        false
+    };
+    if already_v2 {
+        return Ok(());
+    }
+    let stamp = Utc::now()
+        .format("%Y%m%dT%H%M%S%.3fZ")
+        .to_string()
+        .replace('.', "");
+    let backup_name = format!("maimailab-pre-0002-backup-{stamp}.db");
+    let backup_path = db_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(backup_name);
+    let backup_str = backup_path.to_string_lossy().to_string();
+    conn.execute("VACUUM INTO ?1", rusqlite::params![backup_str])
+        .map_err(|e| {
+            format!(
+                "数据库升级前备份失败，已中止迁移以保护原数据 ({}): {e}",
+                backup_path.display()
+            )
+        })?;
+    Ok(())
+}
+
 fn migrate(conn: &Connection) -> DbResult<()> {
-    conn.execute_batch(MIGRATION_0001)
-        .map_err(|e| format!("执行 0001 迁移失败: {e}"))?;
-    conn.execute(
-        "INSERT OR IGNORE INTO schema_migrations(version,name) VALUES (1,'init')",
-        [],
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );",
     )
-    .map_err(|e| format!("记录迁移版本失败: {e}"))?;
+    .map_err(|e| format!("初始化迁移版本表失败: {e}"))?;
+    let applied: std::collections::HashSet<i64> = {
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_migrations")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, i64>(0))
+            .map_err(|e| e.to_string())?;
+        let mut values = std::collections::HashSet::new();
+        for row in rows {
+            values.insert(row.map_err(|e| e.to_string())?);
+        }
+        values
+    };
+    let migrations = [
+        (1_i64, "init", MIGRATION_0001),
+        (2_i64, "reliable_sync_and_groups", MIGRATION_0002),
+    ];
+    for (version, name, sql) in migrations {
+        if applied.contains(&version) {
+            continue;
+        }
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        tx.execute_batch(sql)
+            .map_err(|e| format!("执行 {name} 迁移失败: {e}"))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schema_migrations(version,name) VALUES (?1,?2)",
+            params![version, name],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.commit()
+            .map_err(|e| format!("提交 {name} 迁移失败: {e}"))?;
+    }
     Ok(())
 }
 
@@ -138,8 +226,8 @@ pub fn seed_demo(conn: &Connection) -> DbResult<String> {
     )
     .map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO app_settings(profile_id,theme,server,ruleset,rating_source_preference,updated_at)
-         VALUES (?1,'dark','CN','community_classic_2026_12','reported_first',?2)",
+        "INSERT INTO app_settings(profile_id,theme,server,game_version,game_version_id,ruleset,rating_source_preference,updated_at)
+         VALUES (?1,'dark','CN','舞萌DX 2027',26000,'auto','reported_first',?2)",
         params![profile_id, ts],
     )
     .map_err(|e| e.to_string())?;
@@ -182,9 +270,13 @@ pub fn seed_demo(conn: &Connection) -> DbResult<String> {
             params![external_id, song_id, ts],
         )?;
         tx.execute(
-            "INSERT INTO charts(id,song_id,server,chart_type,difficulty_index,chart_variant,released_at,availability,note_designer,b50_group,group_rule_version,created_at,updated_at)
-             VALUES (?1,?2,'CN','DX',3,'default','2026-01-01','available','synthetic',?3,'demo_explicit_v1',?4,?4)",
+            "INSERT INTO charts(id,song_id,server,chart_type,difficulty_index,chart_variant,released_at,availability,note_designer,b50_group,group_rule_version,origin_version,song_version_id,created_at,updated_at)
+             VALUES (?1,?2,'CN','DX',3,'default','2026-01-01','available','synthetic',?3,'demo_explicit_v1',26000,26000,?4,?4)",
             params![chart_id, song_id, group, ts],
+        )?;
+        tx.execute(
+            "INSERT INTO profile_chart_groups(profile_id,chart_id,b50_group,manual_override,updated_at) VALUES (?1,?2,?3,1,?4)",
+            params![profile_id, chart_id, group, ts],
         )?;
         tx.execute(
             "INSERT INTO chart_revisions(id,chart_id,game_version,level_display,constant_x10,notes_total,tap,hold,slide,touch,break_count,availability,valid_from,created_at)
@@ -233,7 +325,7 @@ fn group_from_db(s: &str) -> B50Group {
 pub fn bundle(conn: &Connection) -> DbResult<Value> {
     let profile = conn
         .query_row(
-            "SELECT id,display_name,server,demo,created_at FROM profiles ORDER BY demo DESC, created_at LIMIT 1",
+            "SELECT id,display_name,server,demo,created_at FROM profiles ORDER BY demo ASC, updated_at DESC LIMIT 1",
             [],
             |r| {
                 Ok(json!({
@@ -251,22 +343,23 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
     let Some(profile) = profile else {
         return Ok(json!({ "needsOnboarding": true }));
     };
-    let profile_id = profile["id"].as_str().unwrap_or("");
+    let profile_id = profile["id"].as_str().unwrap_or("").to_string();
 
     let settings = conn
         .query_row(
-            "SELECT theme,server,game_version,ruleset,rating_source_preference,allow_remote_catalog,cache_ttl_hours,anonymize_exports
+            "SELECT theme,server,game_version,game_version_id,ruleset,rating_source_preference,allow_remote_catalog,cache_ttl_hours,anonymize_exports
              FROM app_settings WHERE profile_id=?1",
             params![profile_id],
             |r| Ok(json!({
                 "theme": r.get::<_,String>(0)?,
                 "server": r.get::<_,String>(1)?,
                 "gameVersion": r.get::<_,Option<String>>(2)?,
-                "ruleset": r.get::<_,String>(3)?,
-                "ratingSourcePreference": r.get::<_,String>(4)?,
-                "allowRemoteCatalog": r.get::<_,i64>(5)? != 0,
-                "cacheTtlHours": r.get::<_,i64>(6)?,
-                "anonymizeExports": r.get::<_,i64>(7)? != 0,
+                "gameVersionId": r.get::<_,i64>(3)?,
+                "ruleset": r.get::<_,String>(4)?,
+                "ratingSourcePreference": r.get::<_,String>(5)?,
+                "allowRemoteCatalog": r.get::<_,i64>(6)? != 0,
+                "cacheTtlHours": r.get::<_,i64>(7)?,
+                "anonymizeExports": r.get::<_,i64>(8)? != 0,
             })),
         )
         .optional()
@@ -277,15 +370,17 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
         .prepare(
             "SELECT c.id,c.song_id,s.title,s.artist,s.genre,s.bpm,c.chart_type,c.difficulty_index,
                     cr.level_display,cr.constant_x10,cr.notes_total,cr.tap,cr.hold,cr.slide,cr.touch,cr.break_count,
-                    c.b50_group,c.availability,c.note_designer
+                    COALESCE(pcg.b50_group,'unknown'),c.availability,c.note_designer
              FROM charts c JOIN songs s ON s.id=c.song_id
-             LEFT JOIN chart_revisions cr ON cr.id=(
-                SELECT id FROM chart_revisions WHERE chart_id=c.id ORDER BY valid_from DESC, created_at DESC LIMIT 1)
+             LEFT JOIN profile_chart_groups pcg ON pcg.chart_id=c.id AND pcg.profile_id=?1
+             LEFT JOIN chart_revisions cr ON cr.id=COALESCE(c.current_rev,(
+                SELECT id FROM chart_revisions WHERE chart_id=c.id ORDER BY created_at DESC LIMIT 1))
+             WHERE c.origin_version IS NOT NULL OR c.id LIKE 'demo_%'
              ORDER BY s.title,c.difficulty_index",
         )
         .map_err(|e| e.to_string())?;
     let charts = chart_stmt
-        .query_map([], |r| {
+        .query_map(params![profile_id], |r| {
             Ok(json!({
                 "chartId": r.get::<_,String>(0)?,
                 "songId": r.get::<_,String>(1)?,
@@ -316,22 +411,33 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
         .prepare(
             "SELECT o.id,o.chart_id,o.song_title,o.chart_type,o.difficulty_index,
                     o.achievement_1e4,o.dx_score,o.fc,o.fs,o.rating_reported,o.source_kind,
-                    o.played_at,o.observed_at,c.b50_group,cr.constant_x10,cr.level_display
+                    o.played_at,o.observed_at,CASE WHEN o.chart_type='UTAGE' THEN 'excluded' ELSE COALESCE(pcg.b50_group,'unknown') END,cr.constant_x10,cr.level_display
              FROM score_observations o
              LEFT JOIN charts c ON c.id=o.chart_id
-             LEFT JOIN chart_revisions cr ON cr.id=(
-                SELECT id FROM chart_revisions WHERE chart_id=c.id ORDER BY valid_from DESC, created_at DESC LIMIT 1)
+             LEFT JOIN profile_chart_groups pcg ON pcg.chart_id=c.id AND pcg.profile_id=?1
+             LEFT JOIN chart_revisions cr ON cr.id=COALESCE(c.current_rev,(
+                SELECT id FROM chart_revisions WHERE chart_id=c.id ORDER BY created_at DESC LIMIT 1))
              WHERE o.profile_id=?1
              ORDER BY COALESCE(o.played_at,o.observed_at) DESC, o.created_at DESC",
         )
         .map_err(|e| e.to_string())?;
     let score_rows = score_stmt
         .query_map(params![profile_id], |r| {
-            let group: Option<String> = r.get(13)?;
+            let group: String = r.get(13)?;
+            let score_id: String = r.get(0)?;
+            let db_chart_id: Option<String> = r.get(1)?;
+            let candidate_key = db_chart_id.clone().unwrap_or_else(|| {
+                format!(
+                    "unbound:{}:{}:{}",
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, String>(3).unwrap_or_default(),
+                    r.get::<_, i64>(4).unwrap_or(0)
+                )
+            });
             Ok((
                 json!({
-                    "id": r.get::<_,String>(0)?,
-                    "chartId": r.get::<_,Option<String>>(1)?,
+                    "id": score_id,
+                    "chartId": db_chart_id,
                     "title": r.get::<_,String>(2)?,
                     "chartType": r.get::<_,String>(3)?,
                     "difficultyIndex": r.get::<_,i64>(4)?,
@@ -343,16 +449,14 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
                     "sourceKind": r.get::<_,String>(10)?,
                     "playedAt": r.get::<_,Option<String>>(11)?,
                     "observedAt": r.get::<_,String>(12)?,
-                    "b50Group": group.clone().unwrap_or_else(|| "unknown".to_string()),
+                    "b50Group": group.clone(),
                     "constantX10": r.get::<_,Option<i64>>(14)?,
                     "levelDisplay": r.get::<_,Option<String>>(15)?,
                 }),
                 ScoreCandidate {
-                    score_id: r.get::<_, String>(0)?,
-                    chart_id: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                    group_kind: group
-                        .map(|g| group_from_db(&g))
-                        .unwrap_or(B50Group::Unknown),
+                    score_id,
+                    chart_id: candidate_key,
+                    group_kind: group_from_db(&group),
                     title: r.get::<_, String>(2)?,
                     difficulty_index: r.get::<_, i64>(4)?,
                     level_display: r.get::<_, Option<String>>(15)?,
@@ -370,19 +474,19 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
     for row in score_rows {
         let (value, candidate) = row.map_err(|e| e.to_string())?;
         scores.push(value);
-        if !candidate.chart_id.is_empty() {
-            candidates.push(candidate);
-        }
+        candidates.push(candidate);
     }
 
-    let ruleset = RatingRuleset::default();
+    let ruleset = ruleset_for_profile(conn, &profile_id)?;
     let b50 = select_b50(candidates, &ruleset);
     let b50_json = serde_json::to_value(&b50).map_err(|e| e.to_string())?;
 
     let mut goal_stmt = conn
         .prepare(
             "SELECT id,chart_id,song_title,target_kind,target_achievement_1e4,target_rating,
-                    priority,sort_order,status,tags,notes,updated_at
+                    priority,sort_order,status,tags,notes,updated_at,
+                    (SELECT COUNT(*) FROM practice_events pe WHERE pe.goal_id=practice_goals.id AND pe.event_type='attempt'),
+                    (SELECT pe.achievement_1e4 FROM practice_events pe WHERE pe.goal_id=practice_goals.id AND pe.event_type='attempt' ORDER BY pe.created_at DESC, pe.rowid DESC LIMIT 1)
              FROM practice_goals WHERE profile_id=?1 ORDER BY sort_order,priority DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -401,6 +505,8 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
                 "tags": r.get::<_,Option<String>>(9)?,
                 "notes": r.get::<_,Option<String>>(10)?,
                 "updatedAt": r.get::<_,String>(11)?,
+                "attemptCount": r.get::<_,i64>(12)?,
+                "lastAttempt1e4": r.get::<_,Option<i64>>(13)?,
             }))
         })
         .map_err(|e| e.to_string())?
@@ -428,7 +534,7 @@ pub fn bundle(conn: &Connection) -> DbResult<Value> {
         .map_err(|e| e.to_string())?;
 
     Ok(json!({
-        "schemaVersion": 1,
+        "schemaVersion": 2,
         "profile": profile,
         "settings": settings,
         "charts": charts,
@@ -446,20 +552,23 @@ fn find_or_create_chart(
     artist: Option<&str>,
     chart_type: &str,
     difficulty: i64,
-) -> DbResult<(String, bool)> {
+) -> DbResult<(Option<String>, bool)> {
+    if chart_type == "UTAGE" {
+        return Ok((None, false));
+    }
     let normalized = normalize_title(title);
     let existing: Option<String> = tx
         .query_row(
             "SELECT c.id FROM charts c JOIN songs s ON s.id=c.song_id
              WHERE s.normalized_title=?1 AND c.chart_type=?2 AND c.difficulty_index=?3 AND c.server='CN'
-             LIMIT 1",
+             ORDER BY (c.origin_version IS NOT NULL) DESC, c.updated_at DESC LIMIT 1",
             params![normalized, chart_type, difficulty],
             |r| r.get(0),
         )
         .optional()
         .map_err(|e| e.to_string())?;
     if let Some(id) = existing {
-        return Ok((id, false));
+        return Ok((Some(id), false));
     }
 
     let ts = now();
@@ -482,11 +591,28 @@ fn find_or_create_chart(
         params![revision_id, chart_id, difficulty_label(difficulty, None), ts],
     )?;
     tx.execute(
+        "UPDATE charts SET current_rev=?1 WHERE id=?2",
+        params![revision_id, chart_id],
+    )?;
+    tx.execute(
         "INSERT INTO chart_mappings(id,provider,source_chart_id,local_chart_id,confidence,verification_status,reason,created_at,updated_at)
-         VALUES (?1,'manual',?2,?3,0.2,'unresolved','同名/类型/难度未匹配到已知定数；已隔离为未知分组，不参与精确 B50 估算。',?4,?4)",
+         VALUES (?1,'manual',?2,?3,0.2,'unresolved','同名/类型/难度未匹配到已知定数；已隔离为未知分组，后续刷新公共曲库会自动回填。',?4,?4)",
         params![new_id("map"), format!("manual:{normalized}:{chart_type}:{difficulty}"), chart_id, ts],
     )?;
-    Ok((chart_id, true))
+    Ok((Some(chart_id), true))
+}
+
+pub fn import_values(
+    conn: &Connection,
+    profile_id: &str,
+    values: Vec<Value>,
+    source_kind: &str,
+) -> DbResult<Value> {
+    let parsed: Vec<Result<ScoreInput, String>> = values
+        .into_iter()
+        .map(|v| serde_json::from_value(v).map_err(|e| format!("字段结构无效: {e}")))
+        .collect();
+    import_parsed(conn, profile_id, parsed, source_kind)
 }
 
 pub fn import_records(
@@ -495,47 +621,72 @@ pub fn import_records(
     records: Vec<ScoreInput>,
     source_kind: &str,
 ) -> DbResult<Value> {
+    import_parsed(
+        conn,
+        profile_id,
+        records.into_iter().map(Ok).collect(),
+        source_kind,
+    )
+}
+
+fn import_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    profile_id: &str,
+    records: Vec<Result<ScoreInput, String>>,
+    source_kind: &str,
+) -> DbResult<Value> {
     let mut inserted = 0usize;
     let mut duplicates = 0usize;
     let mut unresolved = 0usize;
     let mut errors = Vec::new();
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let ts = now();
 
-    for (idx, input) in records.into_iter().enumerate() {
-        let result = (|| -> DbResult<()> {
+    for (idx, parsed) in records.into_iter().enumerate() {
+        let result = (|| -> Result<(), String> {
+            let input = parsed.map_err(|m| m.to_string())?;
             let title = input.song_title.trim().to_string();
             if title.is_empty() {
                 return Err("曲名为空".into());
             }
-            let difficulty = input.normalized_difficulty()?;
-            let achievement = input.normalized_achievement()?;
+            let difficulty = input.normalized_difficulty().map_err(|e| e.to_string())?;
+            let achievement = input.normalized_achievement().map_err(|e| e.to_string())?;
+            if input.dx_score.is_some_and(|v| v < 0) {
+                return Err("dx_score 不能为负数".into());
+            }
             let chart_type = input.normalized_chart_type();
-            let (chart_id, created_chart) = find_or_create_chart(
-                &tx,
-                &title,
-                input.artist.as_deref(),
-                &chart_type,
-                difficulty,
-            )?;
+            let (chart_id, created_chart) =
+                find_or_create_chart(tx, &title, input.artist.as_deref(), &chart_type, difficulty)?;
             if created_chart {
                 unresolved += 1;
+            } else if chart_type == "UTAGE" {
+                unresolved += 1;
             }
-            let played_at = input.played_at.clone().filter(|s| !s.trim().is_empty());
+            let played_at = input.normalized_played_at().map_err(|e| e.to_string())?;
             let event_id = input.external_event_id.clone();
+            let fc = normalize_fc(input.fc.as_deref());
+            let fs = normalize_fs(input.fs.as_deref());
             let hash_input = format!(
-                "{profile_id}|{}|{chart_type}|{difficulty}|{achievement}|{}|{}|{}|{}",
-                title,
+                "{profile_id}|{}|{chart_type}|{difficulty}|{achievement}|{}|{}|{}|{}|{}|{}",
+                normalize_title(&title),
                 played_at.clone().unwrap_or_default(),
                 input.dx_score.unwrap_or_default(),
-                input.fc.clone().unwrap_or_default(),
-                event_id.clone().unwrap_or_default()
+                fc.clone().unwrap_or_default(),
+                fs.clone().unwrap_or_default(),
+                event_id.clone().unwrap_or_default(),
+                input.rating_reported.unwrap_or_default(),
             );
             let hash = sha256_hex(&hash_input);
             let exists: Option<String> = tx
                 .query_row(
-                    "SELECT id FROM score_observations WHERE profile_id=?1 AND source_hash=?2",
-                    params![profile_id, hash],
+                    "SELECT id FROM score_observations WHERE profile_id=?1 AND (
+                        source_hash=?2 OR (
+                            LOWER(TRIM(song_title))=LOWER(TRIM(?3)) AND chart_type=?4 AND difficulty_index=?5
+                            AND achievement_1e4=?6 AND COALESCE(played_at,'')=COALESCE(?7,'')
+                            AND COALESCE(dx_score,-1)=COALESCE(?8,-1) AND COALESCE(fc,'')=COALESCE(?9,'')
+                            AND COALESCE(fs,'')=COALESCE(?10,'')
+                        )
+                    ) LIMIT 1",
+                    params![profile_id, hash, title, chart_type, difficulty, achievement, played_at, input.dx_score, fc, fs],
                     |r| r.get(0),
                 )
                 .optional()
@@ -544,33 +695,49 @@ pub fn import_records(
                 duplicates += 1;
                 return Ok(());
             }
+            let requested_source = input.source_kind.as_deref().unwrap_or(source_kind);
+            let effective_source = match requested_source {
+                "manual" | "csv" | "json" | "lxns" | "divingfish" | "screenshot" | "migration"
+                | "demo" => requested_source,
+                _ => "json",
+            };
             tx.execute(
                 "INSERT INTO score_observations(
                   id,profile_id,chart_id,song_title,chart_type,difficulty_index,observed_at,played_at,
-                  achievement_1e4,dx_score,fc,fs,source_kind,external_event_id,source_hash,created_at,updated_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?7,?7)",
+                  achievement_1e4,dx_score,fc,fs,rating_reported,source_kind,external_event_id,source_hash,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?7,?7)",
                 params![
                     new_id("score"), profile_id, chart_id, title, chart_type, difficulty,
-                    ts, played_at, achievement, input.dx_score,
-                    input.fc.as_ref().map(|s| s.trim().to_uppercase()),
-                    input.fs, source_kind, event_id, hash
+                    ts, played_at, achievement, input.dx_score, fc, fs, input.rating_reported,
+                    effective_source, event_id, hash
                 ],
-            )?;
+            ).map_err(|e| e.to_string())?;
             inserted += 1;
             Ok(())
         })();
         if let Err(message) = result {
-            errors.push(json!({ "row": idx + 1, "message": message.to_string() }));
+            errors.push(json!({ "row": idx + 1, "message": message }));
         }
     }
 
-    tx.commit().map_err(|e| format!("提交导入事务失败: {e}"))?;
     Ok(json!({
         "inserted": inserted,
         "duplicates": duplicates,
         "unresolvedCharts": unresolved,
         "errors": errors,
     }))
+}
+
+fn import_parsed(
+    conn: &Connection,
+    profile_id: &str,
+    records: Vec<Result<ScoreInput, String>>,
+    source_kind: &str,
+) -> DbResult<Value> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let report = import_in_tx(&tx, profile_id, records, source_kind)?;
+    tx.commit().map_err(|e| format!("提交导入事务失败: {e}"))?;
+    Ok(report)
 }
 
 pub fn add_goal(conn: &Connection, profile_id: &str, input: Value) -> DbResult<Value> {
@@ -580,13 +747,21 @@ pub fn add_goal(conn: &Connection, profile_id: &str, input: Value) -> DbResult<V
         .get("title")
         .and_then(Value::as_str)
         .unwrap_or("未命名练习")
-        .to_string();
+        .trim();
+    if title.is_empty() {
+        return Err("练习目标名称不能为空".into());
+    }
     let chart_id = input.get("chartId").and_then(Value::as_str);
     let target_kind = input
         .get("targetKind")
         .and_then(Value::as_str)
         .unwrap_or("custom");
     let target_achievement = input.get("targetAchievement1e4").and_then(Value::as_i64);
+    if let Some(a) = target_achievement {
+        if !(0..=1_010_000).contains(&a) {
+            return Err("目标达成率超出范围".into());
+        }
+    }
     let target_rating = input.get("targetRating").and_then(Value::as_i64);
     let tags = input.get("tags").and_then(Value::as_str);
     let notes = input.get("notes").and_then(Value::as_str);
@@ -607,48 +782,82 @@ pub fn add_goal(conn: &Connection, profile_id: &str, input: Value) -> DbResult<V
 
 pub fn update_goal(conn: &Connection, goal_id: &str, patch: Value) -> DbResult<()> {
     let ts = now();
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let exists: bool = tx.query_row(
+        "SELECT COUNT(*) FROM practice_goals WHERE id=?1",
+        params![goal_id],
+        |r| r.get::<_, i64>(0),
+    )? > 0;
+    if !exists {
+        return Err("练习目标不存在".into());
+    }
     if let Some(status) = patch.get("status").and_then(Value::as_str) {
-        conn.execute(
+        if !matches!(status, "active" | "done" | "hidden" | "dropped") {
+            return Err("无效的练习目标状态".into());
+        }
+        tx.execute(
             "UPDATE practice_goals SET status=?1,updated_at=?2 WHERE id=?3",
             params![status, ts, goal_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if let Some(notes) = patch.get("notes").and_then(Value::as_str) {
-        conn.execute(
-            "UPDATE practice_goals SET notes=?1,updated_at=?2 WHERE id=?3",
-            params![notes, ts, goal_id],
-        )
-        .map_err(|e| e.to_string())?;
-        conn.execute(
-            "INSERT INTO practice_events(id,goal_id,profile_id,event_type,note,created_at)
-             SELECT ?1,id,profile_id,'note',?2,?3 FROM practice_goals WHERE id=?4",
-            params![new_id("event"), notes, ts, goal_id],
-        )
-        .map_err(|e| e.to_string())?;
-    }
-    if let Some(order) = patch.get("sortOrder").and_then(Value::as_i64) {
-        conn.execute(
-            "UPDATE practice_goals SET sort_order=?1,updated_at=?2 WHERE id=?3",
-            params![order, ts, goal_id],
-        )
-        .map_err(|e| e.to_string())?;
+        )?;
     }
     if let Some(achievement) = patch.get("attemptAchievement1e4").and_then(Value::as_i64) {
-        conn.execute(
+        if !(0..=1_010_000).contains(&achievement) {
+            return Err("尝试达成率超出范围".into());
+        }
+        let note = patch.get("attemptNote").and_then(Value::as_str);
+        tx.execute(
             "INSERT INTO practice_events(id,goal_id,profile_id,event_type,achievement_1e4,note,created_at)
              SELECT ?1,id,profile_id,'attempt',?2,?3,?4 FROM practice_goals WHERE id=?5",
-            params![new_id("event"), achievement, patch.get("notes").and_then(Value::as_str), ts, goal_id],
-        ).map_err(|e| e.to_string())?;
+            params![new_id("event"), achievement, note, ts, goal_id],
+        )?;
     }
+    if let Some(notes) = patch.get("notes").and_then(Value::as_str) {
+        tx.execute(
+            "UPDATE practice_goals SET notes=?1,updated_at=?2 WHERE id=?3",
+            params![notes, ts, goal_id],
+        )?;
+        if patch.get("attemptAchievement1e4").is_none() {
+            tx.execute(
+                "INSERT INTO practice_events(id,goal_id,profile_id,event_type,note,created_at)
+                 SELECT ?1,id,profile_id,'note',?2,?3 FROM practice_goals WHERE id=?4",
+                params![new_id("event"), notes, ts, goal_id],
+            )?;
+        }
+    }
+    if let Some(order) = patch.get("sortOrder").and_then(Value::as_i64) {
+        tx.execute(
+            "UPDATE practice_goals SET sort_order=?1,updated_at=?2 WHERE id=?3",
+            params![order, ts, goal_id],
+        )?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
-pub fn delete_score(conn: &Connection, score_id: &str) -> DbResult<()> {
+pub fn reorder_goals(
+    conn: &Connection,
+    profile_id: &str,
+    ordered_ids: &[String],
+) -> DbResult<Value> {
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    for (index, id) in ordered_ids.iter().enumerate() {
+        let changed = tx.execute(
+            "UPDATE practice_goals SET sort_order=?1,updated_at=?2 WHERE id=?3 AND profile_id=?4",
+            params![(index + 1) as i64, now(), id, profile_id],
+        )?;
+        if changed != 1 {
+            return Err("排序列表包含不存在或不属于当前档案的目标".into());
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    bundle(conn)
+}
+
+pub fn delete_score(conn: &Connection, profile_id: &str, score_id: &str) -> DbResult<()> {
     let source: Option<String> = conn
         .query_row(
-            "SELECT source_kind FROM score_observations WHERE id=?1",
-            params![score_id],
+            "SELECT source_kind FROM score_observations WHERE id=?1 AND profile_id=?2",
+            params![score_id, profile_id],
             |r| r.get(0),
         )
         .optional()
@@ -656,22 +865,35 @@ pub fn delete_score(conn: &Connection, score_id: &str) -> DbResult<()> {
     let Some(source) = source else {
         return Ok(());
     };
-    if !matches!(source.as_str(), "manual" | "csv" | "json" | "demo") {
-        return Err(
-            "远程同步成绩不能作为单条本地记录删除；可在数据源管理中清除本地缓存后重新同步。".into(),
-        );
+    if !matches!(
+        source.as_str(),
+        "manual" | "csv" | "json" | "demo" | "migration"
+    ) {
+        return Err("远程同步成绩不能作为单条本地记录删除；可通过数据源同步覆盖，或导出备份后清除演示数据。".into());
     }
     conn.execute(
-        "DELETE FROM score_observations WHERE id=?1",
-        params![score_id],
+        "DELETE FROM score_observations WHERE id=?1 AND profile_id=?2",
+        params![score_id, profile_id],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
 }
 
 pub fn clear_demo(conn: &Connection) -> DbResult<()> {
+    let other: Option<String> = conn
+        .query_row(
+            "SELECT id FROM profiles WHERE demo=0 ORDER BY created_at LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM profiles WHERE demo=1", [])
         .map_err(|e| e.to_string())?;
+    if let Some(pid) = other {
+        ensure_profile_groups(conn, &pid)?;
+        recompute_groups_for_profile(conn, &pid)?;
+    }
     Ok(())
 }
 
@@ -681,7 +903,9 @@ pub fn ensure_default_profile(
     display_name: &str,
 ) -> DbResult<String> {
     if mode == "demo" {
-        return seed_demo(conn);
+        let id = seed_demo(conn)?;
+        ensure_profile_groups(conn, &id)?;
+        return Ok(id);
     }
     let existing: Option<String> = conn
         .query_row(
@@ -691,55 +915,418 @@ pub fn ensure_default_profile(
         )
         .optional()
         .map_err(|e| e.to_string())?;
-    if let Some(id) = existing {
-        return Ok(id);
-    }
-    let id = new_id("profile");
-    let ts = now();
-    conn.execute(
-        "INSERT INTO profiles(id,display_name,server,demo,created_at,updated_at) VALUES (?1,?2,'CN',0,?3,?3)",
-        params![id, display_name, ts],
-    ).map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO app_settings(profile_id,theme,server,ruleset,updated_at) VALUES (?1,'dark','CN','community_classic_2026_12',?2)",
-        params![id, ts],
-    ).map_err(|e| e.to_string())?;
+    let id = if let Some(id) = existing {
+        id
+    } else {
+        let id = new_id("profile");
+        let ts = now();
+        conn.execute(
+            "INSERT INTO profiles(id,display_name,server,demo,created_at,updated_at) VALUES (?1,?2,'CN',0,?3,?3)",
+            params![id, display_name, ts],
+        ).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO app_settings(profile_id,theme,server,game_version,game_version_id,ruleset,rating_source_preference,updated_at) VALUES (?1,'dark','CN','舞萌DX 2027',26000,'auto','reported_first',?2)",
+            params![id, ts],
+        ).map_err(|e| e.to_string())?;
+        id
+    };
+    recompute_groups_for_profile(conn, &id)?;
     Ok(id)
 }
 
-pub fn update_settings(conn: &Connection, profile_id: &str, patch: Value) -> DbResult<Value> {
+fn ruleset_for_profile(conn: &Connection, profile_id: &str) -> DbResult<RatingRuleset> {
+    let (ruleset_name, game_version_id, pref) = conn.query_row(
+        "SELECT ruleset,game_version_id,rating_source_preference FROM app_settings WHERE profile_id=?1",
+        params![profile_id],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
+    ).optional().map_err(|e| e.to_string())?.unwrap_or(("auto".to_string(), 26000, "reported_first".to_string()));
+    Ok(RatingRuleset::for_settings(
+        &ruleset_name,
+        game_version_id,
+        &pref,
+    ))
+}
+
+fn game_version_label(id: i64) -> String {
+    match id {
+        26000 => "舞萌DX 2027",
+        25500 => "舞萌DX 2026",
+        25000 => "舞萌DX 2025",
+        24000 => "舞萌DX 2024",
+        23000 => "舞萌DX 2023",
+        22000 => "舞萌DX 2022",
+        21000 => "舞萌DX 2021",
+        20000 => "舞萌DX",
+        _ => return id.to_string(),
+    }
+    .to_string()
+}
+
+fn apply_settings_patch_tx(
+    tx: &rusqlite::Transaction<'_>,
+    profile_id: &str,
+    patch: &Value,
+) -> DbResult<()> {
+    let current = tx.query_row(
+        "SELECT theme,server,game_version,game_version_id,ruleset,rating_source_preference,allow_remote_catalog,cache_ttl_hours,anonymize_exports FROM app_settings WHERE profile_id=?1",
+        params![profile_id],
+        |r| Ok((
+            r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, i64>(6)?, r.get::<_, i64>(7)?, r.get::<_, i64>(8)?,
+        )),
+    ).optional()?;
+    let (
+        mut theme,
+        mut server,
+        mut game_version,
+        mut version_id,
+        mut ruleset,
+        mut pref,
+        mut remote,
+        mut ttl,
+        mut anon,
+    ) = current.unwrap_or((
+        "dark".into(),
+        "CN".into(),
+        Some("舞萌DX 2027".into()),
+        26000,
+        "auto".into(),
+        "reported_first".into(),
+        1,
+        24,
+        1,
+    ));
+
+    if let Some(v) = patch.get("theme") {
+        let s = v.as_str().ok_or("theme 必须是字符串")?;
+        if !matches!(s, "dark" | "light") {
+            return Err("theme 仅支持 dark/light".into());
+        }
+        theme = s.to_string();
+    }
+    if let Some(v) = patch.get("server") {
+        let s = v
+            .as_str()
+            .ok_or("server 必须是字符串")?
+            .trim()
+            .to_uppercase();
+        if !matches!(s.as_str(), "CN" | "JP" | "INTL") {
+            return Err("server 仅支持 CN/JP/INTL".into());
+        }
+        server = s;
+    }
+    if let Some(v) = patch.get("gameVersion") {
+        game_version = match v {
+            Value::Null => None,
+            Value::String(s) if s.trim().is_empty() => None,
+            Value::String(s) => Some(s.trim().to_string()),
+            _ => return Err("gameVersion 必须是字符串或 null".into()),
+        };
+    }
+    if let Some(v) = patch.get("gameVersionId") {
+        version_id = match v {
+            Value::Null => 26000,
+            Value::Number(n) => n
+                .as_i64()
+                .filter(|x| *x >= 1000)
+                .ok_or("gameVersionId 无效")?,
+            Value::String(s) if s.trim().is_empty() => 26000,
+            Value::String(s) => s
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| "gameVersionId 不是整数")?,
+            _ => return Err("gameVersionId 无效".into()),
+        };
+        if patch.get("gameVersion").is_none() {
+            game_version = Some(game_version_label(version_id));
+        }
+    }
+    if let Some(v) = patch.get("ruleset") {
+        let s = v.as_str().ok_or("ruleset 必须是字符串")?;
+        if !matches!(s, "auto" | "circle" | "pre_circle") {
+            return Err("ruleset 仅支持 auto/circle/pre_circle".into());
+        }
+        ruleset = s.to_string();
+    }
+    if let Some(v) = patch.get("ratingSourcePreference") {
+        let s = v.as_str().ok_or("ratingSourcePreference 必须是字符串")?;
+        if !matches!(s, "reported_first" | "estimated_first") {
+            return Err("ratingSourcePreference 无效".into());
+        }
+        pref = s.to_string();
+    }
+    if let Some(v) = patch.get("allowRemoteCatalog") {
+        remote = v.as_bool().ok_or("allowRemoteCatalog 必须是布尔值")? as i64;
+    }
+    if let Some(v) = patch.get("anonymizeExports") {
+        anon = v.as_bool().ok_or("anonymizeExports 必须是布尔值")? as i64;
+    }
+    if let Some(v) = patch.get("cacheTtlHours") {
+        let t = v.as_i64().ok_or("cacheTtlHours 必须是整数")?;
+        if !(1..=720).contains(&t) {
+            return Err("cacheTtlHours 必须在 1..=720".into());
+        }
+        ttl = t;
+    }
     let ts = now();
-    let theme = patch.get("theme").and_then(Value::as_str);
-    let game_version = patch.get("gameVersion").and_then(Value::as_str);
-    let allow_remote = patch
-        .get("allowRemoteCatalog")
-        .and_then(Value::as_bool)
-        .map(|v| v as i64);
-    let anonymize = patch
-        .get("anonymizeExports")
-        .and_then(Value::as_bool)
-        .map(|v| v as i64);
-    conn.execute(
-        "UPDATE app_settings SET
-           theme = COALESCE(?2, theme),
-           game_version = CASE WHEN ?3 IS NULL THEN game_version ELSE ?3 END,
-           allow_remote_catalog = COALESCE(?4, allow_remote_catalog),
-           anonymize_exports = COALESCE(?5, anonymize_exports),
-           updated_at = ?6
-         WHERE profile_id=?1",
-        params![profile_id, theme, game_version, allow_remote, anonymize, ts],
+    tx.execute(
+        "INSERT INTO app_settings(profile_id,theme,server,game_version,game_version_id,ruleset,rating_source_preference,allow_remote_catalog,cache_ttl_hours,anonymize_exports,updated_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+         ON CONFLICT(profile_id) DO UPDATE SET theme=excluded.theme,server=excluded.server,game_version=excluded.game_version,
+           game_version_id=excluded.game_version_id,ruleset=excluded.ruleset,rating_source_preference=excluded.rating_source_preference,
+           allow_remote_catalog=excluded.allow_remote_catalog,cache_ttl_hours=excluded.cache_ttl_hours,
+           anonymize_exports=excluded.anonymize_exports,updated_at=excluded.updated_at",
+        params![profile_id, theme, server, game_version, version_id, ruleset, pref, remote, ttl, anon, ts],
     )?;
+    if patch.get("server").is_some() || patch.get("displayName").is_some() {
+        let display_name = patch
+            .get("displayName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(name) = display_name {
+            tx.execute(
+                "UPDATE profiles SET server=?1,display_name=?2,updated_at=?3 WHERE id=?4",
+                params![server, name, ts, profile_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE profiles SET server=?1,updated_at=?2 WHERE id=?3",
+                params![server, ts, profile_id],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn update_settings(conn: &Connection, profile_id: &str, patch: Value) -> DbResult<Value> {
+    {
+        let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        apply_settings_patch_tx(&tx, profile_id, &patch)?;
+        tx.commit().map_err(|e| e.to_string())?;
+    }
+    recompute_groups_for_profile(conn, profile_id)?;
     bundle(conn)
+}
+
+pub fn version_family(version: i64) -> i64 {
+    if version >= 10_000 {
+        (version / 100) * 100
+    } else {
+        version
+    }
+}
+
+pub fn resolve_chart_group(
+    origin_version: Option<i64>,
+    song_version_id: Option<i64>,
+    difficulty: i64,
+    chart_type: &str,
+    availability: &str,
+    song_disabled: bool,
+    current_version: i64,
+    circle_mode: bool,
+    previous_major: Option<i64>,
+) -> &'static str {
+    if chart_type == "UTAGE"
+        || song_disabled
+        || matches!(availability, "disabled" | "unreleased" | "excluded")
+    {
+        return "excluded";
+    }
+    let effective_version = if difficulty == 4 {
+        match (origin_version, song_version_id) {
+            (Some(ov), Some(sv)) if ov > sv => Some(sv),
+            _ => origin_version.or(song_version_id),
+        }
+    } else {
+        origin_version.or(song_version_id)
+    };
+    let Some(v) = effective_version else {
+        return "unknown";
+    };
+    let family = version_family(v);
+    let current_family = version_family(current_version);
+    if family > current_family {
+        return "unknown";
+    }
+    if family == current_family || (circle_mode && previous_major == Some(family)) {
+        "new"
+    } else {
+        "old"
+    }
+}
+
+fn ensure_profile_groups(conn: &Connection, profile_id: &str) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO profile_chart_groups(profile_id,chart_id,b50_group,manual_override,updated_at)
+         SELECT ?1,c.id,COALESCE(c.b50_group,'unknown'),0,?2 FROM charts c",
+        params![profile_id, now()],
+    ).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn recompute_all_groups(conn: &Connection) -> DbResult<()> {
+    let ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM profiles")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for id in ids {
+        recompute_groups_for_profile(conn, &id)?;
+    }
+    Ok(())
+}
+
+pub fn recompute_groups_for_profile(conn: &Connection, profile_id: &str) -> DbResult<()> {
+    ensure_profile_groups(conn, profile_id)?;
+    let (game_version_id, ruleset_name) = conn
+        .query_row(
+            "SELECT game_version_id,ruleset FROM app_settings WHERE profile_id=?1",
+            params![profile_id],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or((26000, "auto".to_string()));
+    let current_family = version_family(game_version_id);
+    let circle_mode =
+        ruleset_name == "circle" || (ruleset_name != "pre_circle" && current_family >= 26000);
+
+    let mut major_set = std::collections::BTreeSet::new();
+    for v in [20000_i64, 21000, 22000, 23000, 24000, 25000, 25500, 26000] {
+        if v < current_family {
+            major_set.insert(v);
+        }
+    }
+    let rows: Vec<(Option<i64>, Option<i64>)> = {
+        let mut stmt = conn.prepare("SELECT origin_version,song_version_id FROM charts WHERE origin_version IS NOT NULL OR song_version_id IS NOT NULL").map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for (a, b) in rows {
+        for v in [a, b].into_iter().flatten() {
+            let f = version_family(v);
+            if f < current_family {
+                major_set.insert(f);
+            }
+        }
+    }
+    let previous_major = major_set.iter().next_back().copied();
+
+    let today = utc_plus8_today();
+    let charts: Vec<(String, Option<i64>, Option<i64>, i64, String, String, bool)> = {
+        let mut stmt = conn.prepare(
+            "SELECT c.id,c.origin_version,c.song_version_id,c.difficulty_index,c.chart_type,
+                    CASE WHEN c.released_at IS NOT NULL AND substr(c.released_at,1,10)>?1 THEN 'unreleased' ELSE c.availability END,
+                    s.disabled
+             FROM charts c JOIN songs s ON s.id=c.song_id"
+        ).map_err(|e| e.to_string())?;
+        let mapped = stmt
+            .query_map(params![today], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let ts = now();
+    for (chart_id, origin, song_v, diff, chart_type, availability, disabled) in charts {
+        let group = resolve_chart_group(
+            origin,
+            song_v,
+            diff,
+            &chart_type,
+            &availability,
+            disabled,
+            current_family,
+            circle_mode,
+            previous_major,
+        );
+        tx.execute(
+            "INSERT INTO profile_chart_groups(profile_id,chart_id,b50_group,manual_override,updated_at)
+             VALUES (?1,?2,?3,0,?4)
+             ON CONFLICT(profile_id,chart_id) DO UPDATE SET b50_group=excluded.b50_group,updated_at=excluded.updated_at WHERE manual_override=0",
+            params![profile_id, chart_id, group, ts],
+        )?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn set_chart_group(
+    conn: &Connection,
+    profile_id: &str,
+    chart_id: &str,
+    group: &str,
+) -> DbResult<Value> {
+    if group == "auto" {
+        conn.execute(
+            "DELETE FROM profile_chart_groups WHERE profile_id=?1 AND chart_id=?2",
+            params![profile_id, chart_id],
+        )
+        .map_err(|e| e.to_string())?;
+        recompute_groups_for_profile(conn, profile_id)?;
+    } else {
+        if !matches!(group, "old" | "new" | "unknown" | "excluded") {
+            return Err("无效的 B50 分组".into());
+        }
+        conn.execute(
+            "INSERT INTO profile_chart_groups(profile_id,chart_id,b50_group,manual_override,updated_at) VALUES (?1,?2,?3,1,?4)
+             ON CONFLICT(profile_id,chart_id) DO UPDATE SET b50_group=excluded.b50_group,manual_override=1,updated_at=excluded.updated_at",
+            params![profile_id, chart_id, group, now()],
+        ).map_err(|e| e.to_string())?;
+    }
+    bundle(conn)
+}
+
+fn utc_plus8_today() -> String {
+    (chrono::Utc::now() + chrono::Duration::hours(8))
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+fn release_is_future(release: Option<&str>, today: &str) -> bool {
+    release
+        .map(|s| s.len() >= 10 && &s[..10] > today)
+        .unwrap_or(false)
 }
 
 fn upsert_lxns_chart(
     tx: &rusqlite::Transaction<'_>,
     song_id: &str,
+    song_version_id: Option<i64>,
     chart_type: &str,
     diff: &Value,
     snapshot_id: &str,
 ) -> DbResult<()> {
+    if chart_type == "UTAGE" {
+        return Ok(());
+    }
     let difficulty = diff.get("difficulty").and_then(Value::as_i64).unwrap_or(0);
+    if !(0..=4).contains(&difficulty) {
+        return Err(format!("非法难度索引: {difficulty}").into());
+    }
     let level = diff
         .get("level")
         .and_then(Value::as_str)
@@ -752,24 +1339,22 @@ fn upsert_lxns_chart(
         .get("note_designer")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let version = diff
+    let origin_version = diff
         .get("version")
         .and_then(Value::as_i64)
-        .map(|v| v.to_string());
+        .or(song_version_id);
     let release_date = diff
         .get("release_date")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let availability = if diff.get("locked").and_then(Value::as_bool).unwrap_or(false) {
-        "locked"
-    } else if diff
+    let disabled = diff
         .get("disabled")
         .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+        .unwrap_or(false);
+    let availability = if disabled {
         "disabled"
-    } else if chart_type == "UTAGE" {
-        "utage"
+    } else if release_is_future(release_date.as_deref(), &utc_plus8_today()) {
+        "unreleased"
     } else {
         "available"
     };
@@ -780,43 +1365,177 @@ fn upsert_lxns_chart(
             params![song_id, chart_type, difficulty],
             |r| r.get(0),
         )
-        .optional()
-        .map_err(|e| e.to_string())?
+        .optional()?
         .unwrap_or_else(|| new_id("chart_lxns"));
 
     tx.execute(
-        "INSERT INTO charts(id,song_id,server,chart_type,difficulty_index,chart_variant,released_at,availability,note_designer,b50_group,group_rule_version,created_at,updated_at)
-         VALUES (?1,?2,'CN',?3,?4,'default',?5,?6,?7,'unknown','requires_cn_version_rule',?8,?8)
-         ON CONFLICT(id) DO UPDATE SET released_at=excluded.released_at,availability=excluded.availability,note_designer=excluded.note_designer,updated_at=excluded.updated_at",
-        params![chart_id, song_id, chart_type, difficulty, release_date, availability, designer, ts],
+        "INSERT INTO charts(id,song_id,server,chart_type,difficulty_index,chart_variant,released_at,availability,note_designer,b50_group,group_rule_version,origin_version,song_version_id,created_at,updated_at)
+         VALUES (?1,?2,'CN',?3,?4,'default',?5,?6,?7,'unknown','profile_version_family',?8,?9,?10,?10)
+         ON CONFLICT(id) DO UPDATE SET released_at=excluded.released_at,availability=excluded.availability,
+           note_designer=excluded.note_designer,origin_version=excluded.origin_version,song_version_id=excluded.song_version_id,updated_at=excluded.updated_at",
+        params![chart_id, song_id, chart_type, difficulty, release_date, availability, designer, origin_version, song_version_id, ts],
     )?;
 
     let current_rev: Option<String> = tx
         .query_row(
-            "SELECT id FROM chart_revisions WHERE chart_id=?1 ORDER BY valid_from DESC,created_at DESC LIMIT 1",
+            "SELECT current_rev FROM charts WHERE id=?1",
             params![chart_id],
             |r| r.get(0),
         )
-        .optional()?;
-    let notes = diff.get("notes");
-    if current_rev.is_none() {
+        .optional()?
+        .flatten();
+    let n = diff.get("notes");
+    let val = |key: &str| n.and_then(|x| x.get(key)).and_then(Value::as_i64);
+    let signature = json!({
+        "gameVersion": origin_version.map(|v| v.to_string()),
+        "levelDisplay": level,
+        "constantX10": constant_x10,
+        "notesTotal": val("total"), "tap": val("tap"), "hold": val("hold"),
+        "slide": val("slide"), "touch": val("touch"), "break": val("break"),
+        "availability": availability, "noteDesigner": designer,
+    });
+    let existing_signature = if let Some(rev_id) = &current_rev {
+        tx.query_row(
+            "SELECT r.game_version,r.level_display,r.constant_x10,r.notes_total,r.tap,r.hold,r.slide,r.touch,r.break_count,r.availability,c.note_designer FROM chart_revisions r JOIN charts c ON c.id=r.chart_id WHERE r.id=?1",
+            params![rev_id],
+            |r| Ok(json!({
+                "gameVersion": r.get::<_,Option<String>>(0)?,
+                "levelDisplay": r.get::<_,Option<String>>(1)?,
+                "constantX10": r.get::<_,Option<i64>>(2)?,
+                "notesTotal": r.get::<_,Option<i64>>(3)?, "tap": r.get::<_,Option<i64>>(4)?, "hold": r.get::<_,Option<i64>>(5)?,
+                "slide": r.get::<_,Option<i64>>(6)?, "touch": r.get::<_,Option<i64>>(7)?, "break": r.get::<_,Option<i64>>(8)?,
+                "availability": r.get::<_,String>(9)?, "noteDesigner": r.get::<_,Option<String>>(10)?,
+            })),
+        ).optional()?
+    } else {
+        None
+    };
+    if existing_signature.as_ref() != Some(&signature) {
+        let revision_id = new_id("rev_lxns");
         tx.execute(
             "INSERT INTO chart_revisions(id,chart_id,snapshot_id,game_version,level_display,constant_x10,
               notes_total,tap,hold,slide,touch,break_count,availability,valid_from,created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?14)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
             params![
-                new_id("rev_lxns"), chart_id, snapshot_id, version, level, constant_x10,
-                notes.and_then(|n| n.get("total")).and_then(Value::as_i64),
-                notes.and_then(|n| n.get("tap")).and_then(Value::as_i64),
-                notes.and_then(|n| n.get("hold")).and_then(Value::as_i64),
-                notes.and_then(|n| n.get("slide")).and_then(Value::as_i64),
-                notes.and_then(|n| n.get("touch")).and_then(Value::as_i64),
-                notes.and_then(|n| n.get("break")).and_then(Value::as_i64),
+                revision_id, chart_id, snapshot_id, signature["gameVersion"].as_str(), signature["levelDisplay"].as_str(), constant_x10,
+                val("total"), val("tap"), val("hold"), val("slide"), val("touch"), val("break"),
                 availability, release_date.unwrap_or_else(|| ts.clone()), ts
             ],
         )?;
+        tx.execute(
+            "UPDATE charts SET current_rev=?1 WHERE id=?2",
+            params![revision_id, chart_id],
+        )?;
     }
     Ok(())
+}
+
+fn rebind_unmatched_scores_tx(tx: &rusqlite::Transaction<'_>) -> DbResult<usize> {
+    let mut title_map = std::collections::HashMap::<(String, String, i64), Vec<String>>::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT c.id,c.chart_type,c.difficulty_index,s.title,x.external_id
+             FROM charts c JOIN songs s ON s.id=c.song_id
+             LEFT JOIN song_external_ids x ON x.song_id=c.song_id AND x.provider='lxns'
+             WHERE c.origin_version IS NOT NULL AND c.server='CN' AND c.chart_type <> 'UTAGE'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (chart_id, chart_type, diff, title, _ext) = row?;
+            let key = (chart_type, title_key(&title), diff);
+            title_map.entry(key).or_default().push(chart_id.clone());
+        }
+    }
+    // Build a direct (external_id, type, difficulty) map separately to avoid mixing key shapes.
+    let mut direct_map = std::collections::HashMap::<(String, String, i64), String>::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT x.external_id,c.chart_type,c.difficulty_index,c.id
+             FROM song_external_ids x JOIN charts c ON c.song_id=x.song_id
+             WHERE x.provider='lxns' AND c.chart_type <> 'UTAGE'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (ext, kind, diff, id) = row?;
+            direct_map.entry((ext, kind, diff)).or_insert(id);
+        }
+    }
+
+    let mut target_map = std::collections::HashMap::<(String, String, i64), String>::new();
+    for (k, ids) in title_map {
+        if ids.len() == 1 {
+            target_map.insert((k.0, k.1, k.2), ids.into_iter().next().unwrap());
+        }
+    }
+
+    let candidates: Vec<(String, Option<String>, String, String, i64)> = {
+        let mut stmt = tx.prepare(
+            "SELECT o.id,o.external_song_id,o.song_title,o.chart_type,o.difficulty_index
+             FROM score_observations o LEFT JOIN charts cur ON cur.id=o.chart_id
+             WHERE (o.chart_id IS NULL OR (cur.origin_version IS NULL AND cur.id NOT LIKE 'demo_%'))
+               AND o.chart_type <> 'UTAGE'",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let mut changed = 0usize;
+    for (score_id, ext_id, title, chart_type, diff) in candidates {
+        let found = ext_id
+            .as_ref()
+            .and_then(|e| direct_map.get(&(e.clone(), chart_type.clone(), diff)))
+            .or_else(|| target_map.get(&(chart_type.clone(), title_key(&title), diff)));
+        if let Some(chart_id) = found {
+            changed += tx.execute(
+                "UPDATE score_observations SET chart_id=?1 WHERE id=?2",
+                params![chart_id, score_id],
+            )?;
+        }
+    }
+
+    // Remove now-unreferenced manual placeholder charts left behind by rebinding.
+    tx.execute(
+        "DELETE FROM chart_revisions WHERE chart_id IN (
+            SELECT c.id FROM charts c WHERE c.origin_version IS NULL AND c.id NOT LIKE 'demo_%'
+            AND NOT EXISTS (SELECT 1 FROM score_observations o WHERE o.chart_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=c.id))",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM chart_mappings WHERE local_chart_id IN (
+            SELECT c.id FROM charts c WHERE c.origin_version IS NULL AND c.id NOT LIKE 'demo_%'
+            AND NOT EXISTS (SELECT 1 FROM score_observations o WHERE o.chart_id=c.id)
+            AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=c.id))",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM charts WHERE origin_version IS NULL AND id NOT LIKE 'demo_%'
+         AND NOT EXISTS (SELECT 1 FROM score_observations o WHERE o.chart_id=charts.id)
+         AND NOT EXISTS (SELECT 1 FROM practice_goals g WHERE g.chart_id=charts.id)",
+        [],
+    )?;
+    tx.execute("DELETE FROM songs WHERE origin_version IS NULL AND NOT EXISTS (SELECT 1 FROM charts c WHERE c.song_id=songs.id)", [])?;
+    Ok(changed)
+}
+
+fn title_key(title: &str) -> String {
+    normalize_title(title).to_lowercase()
 }
 
 pub fn upsert_lxns_catalog(conn: &Connection, body: &Value) -> DbResult<Value> {
@@ -829,12 +1548,12 @@ pub fn upsert_lxns_catalog(conn: &Connection, body: &Value) -> DbResult<Value> {
     let ts = now();
     let snapshot_id = new_id("snapshot");
     let raw_sha = sha256_hex(&body.to_string());
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
         "INSERT INTO catalog_snapshots(id,provider,server,game_version,fetched_at,sha256,schema_version,status)
-         VALUES (?1,'lxns','CN',NULL,?2,?3,1,'success')",
+         VALUES (?1,'lxns','CN','multi',?2,?3,2,'running')",
         params![snapshot_id, ts, raw_sha],
     )?;
-    let tx = conn.unchecked_transaction()?;
     let mut song_count = 0usize;
     let mut chart_count = 0usize;
     for song in songs {
@@ -857,8 +1576,8 @@ pub fn upsert_lxns_catalog(conn: &Connection, body: &Value) -> DbResult<Value> {
             .get("disabled")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let normalized = normalize_title(&title);
-
+        let song_version_id = song.get("version").and_then(Value::as_i64);
+        let normalized = title_key(&title);
         let song_id: String = tx
             .query_row(
                 "SELECT song_id FROM song_external_ids WHERE provider='lxns' AND external_id=?1",
@@ -867,22 +1586,20 @@ pub fn upsert_lxns_catalog(conn: &Connection, body: &Value) -> DbResult<Value> {
             )
             .optional()?
             .unwrap_or_else(|| new_id("song_lxns"));
-
         tx.execute(
-            "INSERT INTO songs(id,title,normalized_title,artist,genre,bpm,release_date,disabled,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?9)
+            "INSERT INTO songs(id,title,normalized_title,artist,genre,bpm,release_date,disabled,origin_version,created_at,updated_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?10)
              ON CONFLICT(id) DO UPDATE SET title=excluded.title,normalized_title=excluded.normalized_title,
                artist=excluded.artist,genre=excluded.genre,bpm=excluded.bpm,release_date=excluded.release_date,
-               disabled=excluded.disabled,updated_at=excluded.updated_at",
-            params![song_id, title, normalized, artist, genre, bpm, release_date, disabled as i64, ts],
+               disabled=excluded.disabled,origin_version=excluded.origin_version,updated_at=excluded.updated_at",
+            params![song_id, title, normalized, artist, genre, bpm, release_date, disabled as i64, song_version_id, ts],
         )?;
         tx.execute(
-            "INSERT INTO song_external_ids(provider,external_id,song_id,created_at)
-             VALUES ('lxns',?1,?2,?3) ON CONFLICT(provider,external_id) DO UPDATE SET song_id=excluded.song_id",
+            "INSERT INTO song_external_ids(provider,external_id,song_id,created_at) VALUES ('lxns',?1,?2,?3)
+             ON CONFLICT(provider,external_id) DO UPDATE SET song_id=excluded.song_id",
             params![external_id, song_id, ts],
         )?;
         song_count += 1;
-
         if let Some(diffs) = song.get("difficulties").and_then(Value::as_object) {
             for (kind, arr) in diffs {
                 let chart_type = match kind.as_str() {
@@ -892,16 +1609,44 @@ pub fn upsert_lxns_catalog(conn: &Connection, body: &Value) -> DbResult<Value> {
                 };
                 if let Some(items) = arr.as_array() {
                     for diff in items {
-                        upsert_lxns_chart(&tx, &song_id, chart_type, diff, &snapshot_id)?;
-                        chart_count += 1;
+                        upsert_lxns_chart(
+                            &tx,
+                            &song_id,
+                            song_version_id,
+                            chart_type,
+                            diff,
+                            &snapshot_id,
+                        )?;
+                        if chart_type != "UTAGE" {
+                            chart_count += 1;
+                        }
                     }
                 }
             }
         }
     }
+    let rebound = rebind_unmatched_scores_tx(&tx)?;
+    tx.execute(
+        "UPDATE catalog_snapshots SET status='success',fetched_at=?1 WHERE id=?2",
+        params![ts, snapshot_id],
+    )?;
     tx.commit()?;
+
+    let profile_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare("SELECT id FROM profiles")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    for pid in profile_ids {
+        recompute_groups_for_profile(conn, &pid)?;
+    }
     Ok(
-        json!({ "songs": song_count, "charts": chart_count, "snapshotId": snapshot_id, "fetchedAt": ts }),
+        json!({ "songs": song_count, "charts": chart_count, "reboundScores": rebound, "snapshotId": snapshot_id, "fetchedAt": ts }),
     )
 }
 
@@ -911,20 +1656,74 @@ fn find_lxns_chart(
     chart_type: &str,
     difficulty: i64,
 ) -> DbResult<Option<String>> {
-    let value = conn
-        .query_row(
-            "SELECT c.id FROM charts c
-             JOIN song_external_ids x ON x.song_id=c.song_id
-             WHERE x.provider='lxns' AND x.external_id=?1 AND c.chart_type=?2 AND c.difficulty_index=?3
-             LIMIT 1",
-            params![external_song_id, chart_type, difficulty],
-            |r| r.get(0),
-        )
-        .optional()?;
+    if chart_type == "UTAGE" {
+        return Ok(None);
+    }
+    let value = conn.query_row(
+        "SELECT c.id FROM charts c JOIN song_external_ids x ON x.song_id=c.song_id
+         WHERE x.provider='lxns' AND x.external_id=?1 AND c.chart_type=?2 AND c.difficulty_index=?3 LIMIT 1",
+        params![external_song_id, chart_type, difficulty],
+        |r| r.get(0),
+    ).optional()?;
     Ok(value)
 }
 
+fn find_lxns_chart_by_title(
+    conn: &Connection,
+    title: &str,
+    chart_type: &str,
+    difficulty: i64,
+) -> DbResult<Option<String>> {
+    if chart_type == "UTAGE" {
+        return Ok(None);
+    }
+    let key = title_key(title);
+    let mut stmt = conn.prepare(
+        "SELECT c.id,s.title FROM charts c JOIN songs s ON s.id=c.song_id
+         WHERE c.chart_type=?1 AND c.difficulty_index=?2 AND c.origin_version IS NOT NULL",
+    )?;
+    let rows = stmt.query_map(params![chart_type, difficulty], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let (id, candidate_title) = row?;
+        if title_key(&candidate_title) == key {
+            matches.push(id);
+        }
+    }
+    Ok(if matches.len() == 1 {
+        matches.pop()
+    } else {
+        None
+    })
+}
+
 pub fn sync_lxns_scores(conn: &Connection, profile_id: &str, body: &Value) -> DbResult<Value> {
+    let run_id = new_id("sync");
+    let started = now();
+    conn.execute(
+        "INSERT INTO sync_runs(id,started_at,status,message) VALUES (?1,?2,'running','LXNS 个人成绩同步')",
+        params![run_id, started],
+    )?;
+    match sync_lxns_scores_inner(conn, profile_id, body, &run_id) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let _ = conn.execute(
+                "UPDATE sync_runs SET ended_at=?1,status='failed',error_code='SYNC_FAILED',message=?2 WHERE id=?3",
+                params![now(), err.to_string(), run_id],
+            );
+            Err(err)
+        }
+    }
+}
+
+fn sync_lxns_scores_inner(
+    conn: &Connection,
+    profile_id: &str,
+    body: &Value,
+    run_id: &str,
+) -> DbResult<Value> {
     let data = extract_data(body).ok_or("个人成绩响应缺少 data")?;
     let scores = data
         .get("scores")
@@ -932,137 +1731,587 @@ pub fn sync_lxns_scores(conn: &Connection, profile_id: &str, body: &Value) -> Db
         .or_else(|| data.as_array())
         .ok_or("未找到 scores 数组")?;
     let ts = now();
-    let run_id = new_id("sync");
-    conn.execute(
-        "INSERT INTO sync_runs(id,started_at,status,message) VALUES (?1,?2,'running','LXNS session token sync')",
-        params![run_id, ts],
+    let tx = conn.unchecked_transaction()?;
+    let mut new_count = 0usize;
+
+    let mut duplicate_count = 0usize;
+    let mut unresolved = 0usize;
+    let mut utage_count = 0usize;
+    let mut row_errors = Vec::new();
+
+    for (index, score) in scores.iter().enumerate() {
+        let result = (|| -> DbResult<()> {
+            let raw_type = score.get("type").and_then(Value::as_str).unwrap_or("dx");
+            let chart_type = match raw_type.to_ascii_lowercase().as_str() {
+                "standard" | "sd" => "SD",
+                "dx" => "DX",
+                "utage" | "buddy" => "UTAGE",
+                other => return Err(format!("未知谱面类型 {other}").into()),
+            };
+            let external_song_id = score.get("id").map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            });
+            let title = score
+                .get("song_name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    external_song_id
+                        .as_ref()
+                        .and_then(|ext| find_lxns_title(&tx, ext).ok().flatten())
+                })
+                .unwrap_or_else(|| format!("LXNS #{}", ext_or_zero(&external_song_id)));
+            let difficulty = score
+                .get("level_index")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            if chart_type != "UTAGE" && !(0..=4).contains(&difficulty) {
+                return Err(format!("非法难度索引 {difficulty}").into());
+            }
+            let achievement_text = score
+                .get("achievements")
+                .and_then(Value::as_f64)
+                .map(|v| format!("{v:.4}"))
+                .or_else(|| {
+                    score
+                        .get("achievements")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .ok_or("缺少 achievements")?;
+            let achievement_1e4 = crate::domain::rating::parse_achievement(&achievement_text)?;
+            let chart_id = external_song_id
+                .as_deref()
+                .and_then(|ext| {
+                    find_lxns_chart(&tx, ext, chart_type, difficulty)
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| {
+                    find_lxns_chart_by_title(&tx, &title, chart_type, difficulty)
+                        .ok()
+                        .flatten()
+                });
+            if chart_id.is_none() {
+                if chart_type == "UTAGE" {
+                    utage_count += 1;
+                } else {
+                    unresolved += 1;
+                }
+            }
+            let played_at_raw = score
+                .get("play_time")
+                .or_else(|| score.get("last_played_time"))
+                .and_then(Value::as_str);
+            let played_at_normalized: Option<String> = played_at_raw.and_then(|s| {
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .ok()
+                    .map(|d| d.with_timezone(&chrono::Utc).to_rfc3339())
+                    .or_else(|| {
+                        if s.ends_with('Z') || s.contains('+') {
+                            Some(s.to_string())
+                        } else {
+                            Some(format!("{s}Z"))
+                        }
+                    })
+            });
+            let played_at = played_at_normalized.as_deref();
+            let upload_time = score.get("upload_time").and_then(Value::as_str);
+            let fc = normalize_fc(score.get("fc").and_then(Value::as_str));
+            let fs = normalize_fs(score.get("fs").and_then(Value::as_str));
+            let dx_score = score.get("dx_score").and_then(Value::as_i64);
+            let rating_reported = score
+                .get("dx_rating")
+                .and_then(Value::as_f64)
+                .map(|v| v.floor() as i64)
+                .or_else(|| score.get("dx_rating").and_then(Value::as_i64))
+                .or_else(|| score.get("rating").and_then(Value::as_i64));
+            let event_id = format!(
+                "{}:{}",
+                played_at.unwrap_or("no-play-time"),
+                upload_time.unwrap_or("no-upload-time")
+            );
+            let hash = sha256_hex(&format!(
+                "lxns|{profile_id}|{}|{chart_type}|{difficulty}|{achievement_1e4}|{}|{dx_score:?}|{fc:?}|{fs:?}|{rating_reported:?}|{event_id}",
+                external_song_id.as_deref().unwrap_or(&title), played_at.unwrap_or("")
+            ));
+            let exists: Option<(String, i64, Option<i64>, Option<String>)> = tx.query_row(
+                "SELECT id,achievement_1e4,dx_score,fc FROM score_observations WHERE profile_id=?1 AND source_hash=?2",
+                params![profile_id, hash],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            ).optional()?;
+            if exists.is_some() {
+                duplicate_count += 1;
+                return Ok(());
+            }
+            let external_event_id = Some(format!(
+                "{}|{}",
+                external_song_id.as_deref().unwrap_or(&title),
+                played_at.unwrap_or(upload_time.unwrap_or("unknown"))
+            ));
+            tx.execute(
+                "INSERT INTO score_observations(
+                  id,profile_id,chart_id,external_song_id,song_title,chart_type,difficulty_index,
+                  observed_at,played_at,uploaded_at,achievement_1e4,dx_score,fc,fs,rating_reported,
+                  source_kind,external_event_id,source_hash,raw_json,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'lxns',?16,?17,?18,?8,?8)",
+                params![
+                    new_id("score_lxns"), profile_id, chart_id, external_song_id, title, chart_type, difficulty,
+                    ts, played_at, upload_time, achievement_1e4, dx_score, fc, fs, rating_reported,
+                    external_event_id, hash, score.to_string()
+                ],
+            )?;
+            new_count += 1;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            row_errors.push(json!({"row": index + 1, "message": e.to_string()}));
+        }
+    }
+    let rebound = rebind_unmatched_scores_tx(&tx)?;
+    let status = if row_errors.is_empty() {
+        "success"
+    } else {
+        "partial"
+    };
+    let message = format!("同步完成：新增 {new_count}，重复跳过 {duplicate_count}，未匹配 {unresolved}，宴会场排除 {utage_count}，字段错误 {}，回填 {rebound}", row_errors.len());
+    tx.execute(
+        "UPDATE sync_runs SET ended_at=?1,status=?2,new_count=?3,changed_count=?4,unchanged_count=?5,unresolved_count=?6,message=?7 WHERE id=?8",
+        params![now(), status, new_count, 0_i64, duplicate_count, unresolved, message, run_id],
     )?;
+    tx.commit()?;
+    recompute_groups_for_profile(conn, profile_id)?;
+    Ok(json!({
+        "new": new_count, "changed": 0, "unchanged": duplicate_count, "duplicates": duplicate_count,
+        "unresolved": unresolved, "utageExcluded": utage_count, "rebound": rebound, "errors": row_errors, "runId": run_id
+    }))
+}
+
+fn ext_or_zero(v: &Option<String>) -> &str {
+    v.as_deref().unwrap_or("0")
+}
+
+fn find_lxns_title(conn: &Connection, ext: &str) -> DbResult<Option<String>> {
+    Ok(conn.query_row(
+        "SELECT s.title FROM songs s JOIN song_external_ids x ON x.song_id=s.id WHERE x.provider='lxns' AND x.external_id=?1 LIMIT 1",
+        params![ext], |r| r.get(0),
+    ).optional()?)
+}
+
+fn is_divingfish_utage(conn: &Connection, ext: Option<&str>, level_str: Option<&str>) -> DbResult<bool> {
+    if level_str.map(str::trim).unwrap_or("").ends_with('?') {
+        return Ok(true);
+    }
+    if let Some(ext) = ext {
+        let has_utage_only_entry: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM song_external_ids x JOIN songs s ON s.id=x.song_id
+              WHERE x.provider='lxns' AND x.external_id=?1
+                AND NOT EXISTS(SELECT 1 FROM charts c WHERE c.song_id=s.id AND c.chart_type <> 'UTAGE'))",
+            params![ext], |r| r.get(0),
+        )?;
+        return Ok(has_utage_only_entry);
+    }
+    Ok(false)
+}
+
+pub fn sync_divingfish_scores(conn: &Connection, profile_id: &str, body: &Value) -> DbResult<Value> {
+    let run_id = new_id("sync");
+    let started = now();
+    conn.execute(
+        "INSERT INTO sync_runs(id,started_at,status,message) VALUES (?1,?2,'running','水鱼 OAuth 个人成绩同步')",
+        params![run_id, started],
+    )?;
+    match sync_divingfish_scores_inner(conn, profile_id, body, &run_id) {
+        Ok(value) => Ok(value),
+        Err(err) => {
+            let _ = conn.execute(
+                "UPDATE sync_runs SET ended_at=?1,status='failed',error_code='SYNC_FAILED',message=?2 WHERE id=?3",
+                params![now(), err.to_string(), run_id],
+            );
+            Err(err)
+        }
+    }
+}
+
+fn sync_divingfish_scores_inner(
+    conn: &Connection,
+    profile_id: &str,
+    body: &Value,
+    run_id: &str,
+) -> DbResult<Value> {
+    let records = body
+        .get("records")
+        .and_then(Value::as_array)
+        .ok_or("水鱼成绩响应缺少 records 数组")?;
+    let ts = now();
     let tx = conn.unchecked_transaction()?;
     let mut new_count = 0usize;
     let mut duplicate_count = 0usize;
     let mut unresolved = 0usize;
+    let mut utage_count = 0usize;
+    let mut row_errors = Vec::new();
 
-    for score in scores {
-        let Some(title) = score.get("song_name").and_then(Value::as_str) else {
-            continue;
-        };
-        let external_song_id = score.get("id").map(|v| match v {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        });
-        let difficulty = score
-            .get("level_index")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let raw_type = score.get("type").and_then(Value::as_str).unwrap_or("dx");
-        let chart_type = if raw_type.eq_ignore_ascii_case("standard") || raw_type == "SD" {
-            "SD"
-        } else {
-            "DX"
-        };
-        let achievement = if let Some(v) = score.get("achievements").and_then(Value::as_f64) {
-            format!("{v:.4}")
-        } else {
-            score
+    for (index, record) in records.iter().enumerate() {
+        let result = (|| -> DbResult<()> {
+            let raw_type = record.get("type").and_then(Value::as_str).unwrap_or("SD");
+            let mut chart_type = match raw_type.to_ascii_lowercase().as_str() {
+                "standard" | "sd" => "SD",
+                "dx" => "DX",
+                "utage" | "buddy" => "UTAGE",
+                other => return Err(format!("未知谱面类型 {other}").into()),
+            };
+            let external_song_id = record.get("song_id").or_else(|| record.get("id")).map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            });
+            let ext_trimmed: Option<&str> = external_song_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let level_str = record.get("level").and_then(Value::as_str);
+            // 水鱼 /player/records 对部分宴会场返回 type="DX"，但 level 带 "?" 或指向 LXNS 纯宴会曲 ID；
+            // 宴会场不计入 B50，且双人合作达成率可达 200%+，必须在达成率校验与入库前显式排除。
+            if chart_type != "UTAGE" && is_divingfish_utage(&tx, ext_trimmed, level_str)? {
+                chart_type = "UTAGE";
+            }
+            if chart_type == "UTAGE" {
+                utage_count += 1;
+                return Ok(());
+            }
+            let difficulty = record
+                .get("level_index")
+                .and_then(Value::as_i64)
+                .ok_or("缺少 level_index")?;
+            if !(0..=4).contains(&difficulty) {
+                return Err(format!("非法难度索引 {difficulty}").into());
+            }
+            let title = ext_trimmed
+                .and_then(|ext| find_lxns_title(&tx, ext).ok().flatten())
+                .or_else(|| {
+                    record.get("title").or_else(|| record.get("song_name")).and_then(Value::as_str)
+                        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("水鱼 #{}", ext_trimmed.unwrap_or("0")));
+            let achievement_text = record
                 .get("achievements")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        };
-        let Ok(achievement_1e4) = crate::domain::rating::parse_achievement(&achievement) else {
-            unresolved += 1;
-            continue;
-        };
-        let chart_id = match &external_song_id {
-            Some(id) => find_lxns_chart(&tx, id, chart_type, difficulty)?,
-            None => None,
-        };
-        if chart_id.is_none() {
-            unresolved += 1;
+                .and_then(Value::as_f64)
+                .map(|v| format!("{v:.4}"))
+                .or_else(|| record.get("achievements").and_then(Value::as_str).map(str::to_string))
+                .ok_or("缺少 achievements")?;
+            let achievement_1e4 = crate::domain::rating::parse_achievement(&achievement_text)?;
+            let chart_id = ext_trimmed
+                .and_then(|ext| find_lxns_chart(&tx, ext, chart_type, difficulty).ok().flatten())
+                .or_else(|| find_lxns_chart_by_title(&tx, &title, chart_type, difficulty).ok().flatten());
+            if chart_id.is_none() {
+                if chart_type == "UTAGE" {
+                    utage_count += 1;
+                } else {
+                    unresolved += 1;
+                }
+            }
+            let played_at_raw = record.get("play_time").or_else(|| record.get("upload_time")).and_then(Value::as_str);
+            let played_at_norm: Option<String> = played_at_raw.and_then(|s| {
+                chrono::DateTime::parse_from_rfc3339(s)
+                    .ok()
+                    .map(|d| d.with_timezone(&chrono::Utc).to_rfc3339())
+                    .or_else(|| {
+                        if s.ends_with('Z') || s.contains('+') {
+                            Some(s.to_string())
+                        } else {
+                            Some(format!("{s}Z"))
+                        }
+                    })
+            });
+            let played_at = played_at_norm.as_deref();
+            let fc = normalize_fc(record.get("fc").and_then(Value::as_str));
+            let fs = normalize_fs(record.get("fs").and_then(Value::as_str));
+            let dx_score = record.get("dxScore").or_else(|| record.get("dx_score")).and_then(Value::as_i64);
+            let rating_reported = record
+                .get("ra")
+                .and_then(Value::as_f64)
+                .map(|v| v.floor() as i64)
+                .or_else(|| record.get("ra").and_then(Value::as_i64));
+            let hash = sha256_hex(&format!(
+                "divingfish|{profile_id}|{}|{chart_type}|{difficulty}|{achievement_1e4}|{dx_score:?}|{fc:?}|{fs:?}|{rating_reported:?}|{}",
+                ext_trimmed.unwrap_or(&title), played_at.unwrap_or("")
+            ));
+            let exists: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM score_observations WHERE profile_id=?1 AND source_hash=?2",
+                    params![profile_id, hash],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                duplicate_count += 1;
+                return Ok(());
+            }
+            let external_event_id = format!(
+                "divingfish|{}|{chart_type}|{difficulty}",
+                ext_trimmed.unwrap_or(&title)
+            );
+            tx.execute(
+                "INSERT INTO score_observations(
+                  id,profile_id,chart_id,external_song_id,song_title,chart_type,difficulty_index,
+                  observed_at,played_at,achievement_1e4,dx_score,fc,fs,rating_reported,
+                  source_kind,external_event_id,source_hash,raw_json,created_at,updated_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,'divingfish',?15,?16,?17,?8,?8)",
+                params![
+                    new_id("score_df"), profile_id, chart_id, ext_trimmed, title, chart_type, difficulty,
+                    ts, played_at, achievement_1e4, dx_score, fc, fs, rating_reported,
+                    external_event_id, hash, record.to_string()
+                ],
+            )?;
+            new_count += 1;
+            Ok(())
+        })();
+        if let Err(e) = result {
+            row_errors.push(json!({"row": index + 1, "message": e.to_string()}));
         }
-        let event_id = score
-            .get("id")
-            .or_else(|| score.get("upload_time"))
-            .map(|v| v.to_string());
-        let played_at = score
-            .get("last_played_time")
-            .or_else(|| score.get("play_time"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let hash = sha256_hex(&format!(
-            "lxns|{}|{chart_type}|{difficulty}|{achievement_1e4}|{}",
-            external_song_id
-                .clone()
-                .unwrap_or_else(|| title.to_string()),
-            played_at.clone().unwrap_or_default()
-        ));
-        let exists: Option<String> = tx
-            .query_row(
-                "SELECT id FROM score_observations WHERE profile_id=?1 AND source_hash=?2",
-                params![profile_id, hash],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if exists.is_some() {
-            duplicate_count += 1;
-            continue;
-        }
-        tx.execute(
-            "INSERT INTO score_observations(
-              id,profile_id,chart_id,external_song_id,song_title,chart_type,difficulty_index,
-              observed_at,played_at,uploaded_at,achievement_1e4,dx_score,fc,fs,rating_reported,
-              source_kind,external_event_id,source_hash,raw_json,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'lxns',?16,?17,?18,?8,?8)",
-            params![
-                new_id("score_lxns"),
-                profile_id,
-                chart_id,
-                external_song_id,
-                title,
-                chart_type,
-                difficulty,
-                ts,
-                played_at,
-                score.get("upload_time").and_then(Value::as_str),
-                achievement_1e4,
-                score.get("dx_score").and_then(Value::as_i64),
-                score
-                    .get("fc")
-                    .and_then(Value::as_str)
-                    .map(str::to_uppercase),
-                score
-                    .get("fs")
-                    .and_then(Value::as_str)
-                    .map(str::to_uppercase),
-                score
-                    .get("dx_rating")
-                    .and_then(Value::as_i64)
-                    .or_else(|| score.get("rating").and_then(Value::as_i64)),
-                event_id,
-                hash,
-                score.to_string()
-            ],
-        )?;
-        new_count += 1;
     }
-    tx.commit()?;
-    conn.execute(
-        "UPDATE sync_runs SET ended_at=?1,status='success',new_count=?2,unchanged_count=?3,unresolved_count=?4 WHERE id=?5",
-        params![now(), new_count, duplicate_count, unresolved, run_id],
+    let rebound = rebind_unmatched_scores_tx(&tx)?;
+    let status = if row_errors.is_empty() { "success" } else { "partial" };
+    let message = format!(
+        "水鱼同步完成：新增 {new_count}，重复跳过 {duplicate_count}，未匹配 {unresolved}，宴会场排除 {utage_count}，字段错误 {}，回填 {rebound}",
+        row_errors.len()
+    );
+    tx.execute(
+        "UPDATE sync_runs SET ended_at=?1,status=?2,new_count=?3,changed_count=?4,unchanged_count=?5,unresolved_count=?6,message=?7 WHERE id=?8",
+        params![now(), status, new_count, 0_i64, duplicate_count, unresolved, message, run_id],
     )?;
-    Ok(
-        json!({ "new": new_count, "unchanged": duplicate_count, "unresolved": unresolved, "runId": run_id }),
-    )
+    tx.commit()?;
+    recompute_groups_for_profile(conn, profile_id)?;
+    Ok(json!({
+        "new": new_count, "changed": 0, "unchanged": duplicate_count, "duplicates": duplicate_count,
+        "unresolved": unresolved, "utageExcluded": utage_count, "rebound": rebound, "errors": row_errors, "runId": run_id,
+        "waterfish": {
+            "nickname": body.get("nickname").and_then(Value::as_str),
+            "reportedRating": body.get("rating").and_then(Value::as_i64),
+            "additionalRating": body.get("additional_rating").and_then(Value::as_i64),
+            "plate": body.get("plate").and_then(Value::as_str),
+            "totalRecords": records.len()
+        }
+    }))
+}
+pub fn export_backup(conn: &Connection) -> DbResult<Value> {
+    let data = bundle(conn)?;
+    if data.get("needsOnboarding").and_then(Value::as_bool) == Some(true) {
+        return Err("尚未创建档案，无法导出备份".into());
+    }
+    let anonymize = data["settings"]["anonymizeExports"]
+        .as_bool()
+        .unwrap_or(true);
+    let profile = &data["profile"];
+    let mut scores = Vec::new();
+    if let Some(rows) = data["scores"].as_array() {
+        for s in rows {
+            scores.push(json!({
+                "song_title": s["title"],
+                "chart_type": s["chartType"],
+                "difficulty_index": s["difficultyIndex"],
+                "achievement_1e4": s["achievement1e4"],
+                "played_at": s["playedAt"],
+                "dx_score": s["dxScore"],
+                "fc": s["fc"],
+                "fs": s["fs"],
+                "rating_reported": s["reportedRating"],
+                "source_kind": s["sourceKind"],
+            }));
+        }
+    }
+    let mut goals = Vec::new();
+    if let Some(rows) = data["goals"].as_array() {
+        for g in rows {
+            goals.push(json!({
+                "title": g["title"],
+                "target_kind": g["targetKind"],
+                "target_achievement_1e4": g["targetAchievement1e4"],
+                "target_rating": g["targetRating"],
+                "status": g["status"],
+                "sort_order": g["sortOrder"],
+                "tags": g["tags"],
+                "notes": g["notes"],
+            }));
+        }
+    }
+    Ok(json!({
+        "format": "maimai-lab-backup",
+        "schemaVersion": 2,
+        "exportedAt": now(),
+        "anonymized": anonymize,
+        "profile": {
+            "displayName": if anonymize { Value::Null } else { profile["displayName"].clone() },
+            "server": profile["server"].clone(),
+        },
+        "settings": data["settings"],
+        "scores": scores,
+        "goals": goals,
+    }))
 }
 
 pub fn restore_scores(conn: &Connection, profile_id: &str, backup: Value) -> DbResult<Value> {
-    let scores = backup
+    if !backup.is_object() {
+        return Err("备份文件必须是 JSON 对象".into());
+    }
+    let raw_scores = backup
         .get("scores")
         .and_then(Value::as_array)
-        .ok_or("备份文件缺少 scores 数组")?;
-    let inputs: Vec<ScoreInput> = scores
-        .iter()
-        .filter_map(|s| serde_json::from_value(s.clone()).ok())
+        .cloned()
+        .unwrap_or_default();
+    let parsed: Vec<Result<ScoreInput, String>> = raw_scores
+        .into_iter()
+        .map(|v| serde_json::from_value::<ScoreInput>(v).map_err(|e| format!("字段结构无效: {e}")))
         .collect();
-    import_records(conn, profile_id, inputs, "json")
+
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    let report = import_in_tx(&tx, profile_id, parsed, "restore")?;
+    if let Some(errors) = report["errors"].as_array() {
+        if !errors.is_empty() {
+            let preview: Vec<String> = errors
+                .iter()
+                .take(5)
+                .map(|e| {
+                    format!(
+                        "第 {} 行: {}",
+                        e["row"],
+                        e["message"].as_str().unwrap_or("错误")
+                    )
+                })
+                .collect();
+            return Err(format!(
+                "备份预检未通过，已整体回滚（共 {} 条错误）：{}",
+                errors.len(),
+                preview.join("；")
+            )
+            .into());
+        }
+    }
+
+    let mut restored_goals = 0usize;
+    if let Some(goals) = backup.get("goals").and_then(Value::as_array) {
+        let ts = now();
+        for g in goals {
+            let title = g.get("title").and_then(Value::as_str).unwrap_or("").trim();
+            if title.is_empty() {
+                continue;
+            }
+            let exists: Option<String> = tx.query_row(
+                "SELECT id FROM practice_goals WHERE profile_id=?1 AND song_title=?2 AND target_kind=?3 AND COALESCE(notes,'')=COALESCE(?4,'') LIMIT 1",
+                params![profile_id, title, g.get("target_kind").and_then(Value::as_str).unwrap_or("custom"), g.get("notes").and_then(Value::as_str)],
+                |r| r.get(0),
+            ).optional()?;
+            if exists.is_some() {
+                continue;
+            }
+            let sort_order = g
+                .get("sort_order")
+                .and_then(Value::as_i64)
+                .unwrap_or(restored_goals as i64 + 1);
+            let status = match g.get("status").and_then(Value::as_str).unwrap_or("active") {
+                "done" => "done",
+                "hidden" => "hidden",
+                "dropped" => "dropped",
+                _ => "active",
+            };
+            tx.execute(
+                "INSERT INTO practice_goals(id,profile_id,chart_id,song_title,target_kind,target_achievement_1e4,target_rating,priority,sort_order,status,tags,notes,created_at,updated_at)
+                 VALUES (?1,?2,NULL,?3,?4,?5,?6,?7,?7,?8,?9,?10,?11,?11)",
+                params![
+                    new_id("goal"), profile_id, title, g.get("target_kind").and_then(Value::as_str).unwrap_or("custom"),
+                    g.get("target_achievement_1e4").and_then(Value::as_i64), g.get("target_rating").and_then(Value::as_i64),
+                    sort_order, status, g.get("tags").and_then(Value::as_str), g.get("notes").and_then(Value::as_str), ts
+                ],
+            )?;
+            restored_goals += 1;
+        }
+    }
+
+    if let Some(settings) = backup.get("settings").filter(|v| v.is_object()) {
+        apply_settings_patch_tx(&tx, profile_id, settings)?;
+    }
+    if let Some(server) = backup.pointer("/profile/server").and_then(Value::as_str) {
+        if matches!(server, "CN" | "JP" | "INTL") {
+            tx.execute(
+                "UPDATE profiles SET server=?1 WHERE id=?2",
+                params![server, profile_id],
+            )?;
+        }
+    }
+    if backup
+        .pointer("/profile/displayName")
+        .and_then(Value::as_str)
+        .is_some()
+    {
+        let name = backup
+            .pointer("/profile/displayName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim();
+        if !name.is_empty() {
+            tx.execute(
+                "UPDATE profiles SET display_name=?1 WHERE id=?2",
+                params![name, profile_id],
+            )?;
+        }
+    }
+    tx.commit().map_err(|e| format!("提交恢复事务失败: {e}"))?;
+    recompute_groups_for_profile(conn, profile_id)?;
+    let mut out = report;
+    out["restoredGoals"] = json!(restored_goals);
+    out["restoredSettings"] = json!(backup.get("settings").is_some());
+    Ok(out)
+}
+
+#[cfg(test)]
+mod divingfish_db_tests {
+    use super::*;
+
+    #[test]
+    fn divingfish_utage_and_unmatched_are_handled_idempotently() -> DbResult<()> {
+        let tmp = std::env::temp_dir().join(format!("ml-df-test-{}.db", Uuid::new_v4()));
+        let conn = open_database(&tmp)?;
+        let result = (|| -> DbResult<()> {
+            let pid = ensure_default_profile(&conn, "local", "测试")?;
+            upsert_lxns_catalog(&conn, &json!({
+                "data": { "songs": [
+                    { "id": 1001, "title": "Normal Song", "version": 24500, "release_date": "2024-06-06",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 3, "level": "12+", "level_value": 12.7, "version": 24500, "release_date": "2024-06-06" }
+                      ], "utage": [] } },
+                    { "id": 100018, "title": "[協]Love You", "version": 24000, "release_date": "2024-06-06",
+                      "difficulties": { "standard": [], "dx": [], "utage": [
+                        { "type": "utage", "difficulty": 0, "level": "13?", "level_value": 0, "version": 24000, "release_date": "2024-06-06" }
+                      ] } }
+                ] }
+            }))?;
+            let body = json!({
+                "nickname": "tester", "rating": 15000,
+                "records": [
+                    { "song_id": 1001, "type": "DX", "level_index": 3, "level": "12+", "achievements": 100.5123, "fc": "ap", "fs": "fsdp", "dxScore": 2900, "ra": 345 },
+                    { "song_id": 100018, "type": "DX", "level_index": 0, "level": "13?", "achievements": 201.6689, "fc": "fcp", "dxScore": 4497 },
+                    { "song_id": 999901, "type": "DX", "level_index": 3, "level": "12+", "achievements": 100.9, "fc": "ap" }
+                ]
+            });
+            let r1 = sync_divingfish_scores(&conn, &pid, &body)?;
+            assert_eq!(r1["new"].as_i64().unwrap(), 2, "普通谱面与曲库外曲目入库，宴会场跳过: {r1}");
+            assert_eq!(r1["utageExcluded"].as_i64().unwrap(), 1, "200% 宴会记录不得报字段错误: {r1}");
+            assert_eq!(r1["unresolved"].as_i64().unwrap(), 1);
+            assert_eq!(r1["errors"].as_array().unwrap().len(), 0, "不应有字段错误: {r1}");
+            let df_rows: i64 = conn.query_row("SELECT COUNT(*) FROM score_observations WHERE source_kind='divingfish'", [], |r| r.get(0))?;
+            assert_eq!(df_rows, 2, "宴会场记录不应写入 score_observations");
+
+            let r2 = sync_divingfish_scores(&conn, &pid, &body)?;
+            assert_eq!(r2["unchanged"].as_i64().unwrap(), 2, "重复同步幂等跳过");
+            assert_eq!(r2["new"].as_i64().unwrap(), 0);
+            let df_rows2: i64 = conn.query_row("SELECT COUNT(*) FROM score_observations WHERE source_kind='divingfish'", [], |r| r.get(0))?;
+            assert_eq!(df_rows2, 2);
+
+            let backup = export_backup(&conn)?;
+            assert!(backup.get("divingfish").is_none());
+            Ok(())
+        })();
+        drop(conn);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+        result
+    }
 }

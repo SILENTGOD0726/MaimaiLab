@@ -26,13 +26,18 @@ function routeFromHash(): Route {
   return NAV.some((n) => n.id === value) ? value : 'overview'
 }
 
-function Onboarding({ onStarted }: { onStarted: (bundle: Bundle) => void }) {
+function Onboarding({ onStarted }: { onStarted: (bundle: Bundle, target: Route) => void }) {
   const [busy, setBusy] = useState('')
+  const [error, setError] = useState('')
   const [name, setName] = useState('')
-  async function start(mode: 'demo' | 'empty') {
+  async function start(mode: 'demo' | 'empty', target: Route = 'overview') {
+    if (busy) return
     setBusy(mode)
+    setError('')
     try {
-      onStarted(await bootstrap(mode, name || undefined))
+      onStarted(await bootstrap(mode, name || undefined), target)
+    } catch (e) {
+      setError(String(e))
     } finally { setBusy('') }
   }
   return (
@@ -43,7 +48,8 @@ function Onboarding({ onStarted }: { onStarted: (bundle: Bundle) => void }) {
           <h1>MaimaiLab</h1>
           <p style={{ fontSize: 18, color: 'var(--text)', fontWeight: 700 }}>舞萌 DX 个人成绩实验室</p>
           <p>离线优先、本地数据库、可解释的 B50 与推分模拟。不抓取机台、不拦截凭据、不宣称官方合作。</p>
-          <p>v0.1.0-preview 优先完成演示数据、CSV/JSON 导入、曲库筛选、成绩表、B50、训练计划、备份和成绩卡。</p>
+          <p>v0.1.2-preview：按当前档案与游戏版本计算 B35/B15，支持 CSV/JSON、水鱼 OAuth 与 LXNS 只读同步、备份还原与本地成绩卡。</p>
+          {error && <div className="error-list" role="alert">{error}</div>}
         </div>
         <div className="onboard-panel">
           <h2>选择开始方式</h2>
@@ -54,9 +60,9 @@ function Onboarding({ onStarted }: { onStarted: (bundle: Bundle) => void }) {
           </button>
           <button className="choice" disabled={busy === 'empty'} onClick={() => start('empty')}>
             <h3>建立空的本地档案</h3>
-            <p>随后手动录入、导入 CSV/JSON，或在桌面端使用 LXNS 只读 Token 同步。</p>
+            <p>随后手动录入、导入 CSV/JSON，或使用水鱼 OAuth / LXNS Token 只读同步。</p>
           </button>
-          <a className="btn ghost" href="#/import" onClick={() => start('empty')}>直接导入个人成绩</a>
+          <button className="btn ghost" disabled={!!busy} onClick={() => start('empty', 'import')}>直接导入个人成绩</button>
           <p className="footer-note">数据保存在本机应用数据目录；浏览器预览模式使用 localStorage，并非 Tauri/SQLite 安装包。</p>
         </div>
       </div>
@@ -96,7 +102,7 @@ export default function App() {
   }
 
   if (needsOnboarding || !bundle) {
-    return <Onboarding onStarted={(b) => { setBundle(b); setNeedsOnboarding(false); navigate('overview') }} />
+    return <Onboarding onStarted={(b, target) => { setBundle(b); setNeedsOnboarding(false); navigate(target) }} />
   }
 
   const props = { bundle, onBundle: setBundle, notify }
@@ -119,7 +125,7 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          v0.1.0-preview<br />
+          v0.1.2-preview<br />
           {isTauri ? 'Tauri · SQLite' : '浏览器预览 · localStorage'}
         </div>
       </aside>
@@ -129,7 +135,7 @@ export default function App() {
           <div className="spacer" />
           <span className="pill">{bundle.profile?.demo ? '演示数据' : bundle.profile?.displayName}</span>
           <span className="pill cyan">Rating {bundle.b50.total || '—'}</span>
-          <span className="pill warn">{bundle.settings?.gameVersion ? `版本 ${bundle.settings.gameVersion}` : '国服版本未确认'}</span>
+          <span className="pill warn">{bundle.settings?.gameVersion ? `版本 ${bundle.settings.gameVersion}` : `版本 ${bundle.settings?.gameVersionId ?? 26000}`}</span>
         </header>
         <div className="content">
           {route === 'overview' && <OverviewPage {...props} />}
