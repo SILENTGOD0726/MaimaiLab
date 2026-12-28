@@ -49,15 +49,15 @@ Write-Output "rustc host: $rustcHost"
 # 4. 仅 windows-gnu 需要 MinGW 链接配置（MSVC 工具链不要设置下面的 GNU RUSTFLAGS）
 if ($rustcHost -like '*windows-gnu') {
     # 自动查找 mingw-new（binutils 2.47 ld）与 mingw-synchfix（含补丁版 libkernel32.a）
-    $candMingw = @(
+    $candMingw = @(@(
         $MingwBin,
         (Join-Path $handoffRoot 'toolchain\mingw-new-extracted\mingw64\bin'),
-        (Join-Path $handoffRoot 'toolchain\mingw-new\mingw64\bin'),
-    ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'ld.exe')) }
-    $candSynch = @(
+        (Join-Path $handoffRoot 'toolchain\mingw-new\mingw64\bin')
+    ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'ld.exe')) })
+    $candSynch = @(@(
         $MingwSynchfixDir,
-        (Join-Path $handoffRoot 'toolchain\mingw-synchfix'),
-    ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'libkernel32.a')) }
+        (Join-Path $handoffRoot 'toolchain\mingw-synchfix')
+    ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'libkernel32.a')) })
 
     if ($candMingw.Count -gt 0) {
         $mingwNew = $candMingw[0]
