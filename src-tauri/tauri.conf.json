@@ -32,6 +32,20 @@
     "category": "Utility",
     "shortDescription": "Offline-first maimai DX score lab",
     "longDescription": "MaimaiLab is an unofficial, local-first personal score analysis workbench.",
-    "icon": ["icons/icon.png", "icons/icon.ico"]
+    "licenseFile": "../LICENSE",
+    "icon": ["icons/icon.png", "icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "embedBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"],
+        "displayLanguageSelector": true,
+        "compression": "lzma",
+        "startMenuFolder": "MaimaiLab"
+      }
+    }
   }
 }

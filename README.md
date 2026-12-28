@@ -53,13 +53,17 @@ npm run tauri build
 src-tauri/target/release/bundle/nsis/MaimaiLab_0.1.0-preview_x64-setup.exe
 ```
 
-v0.1.0-preview 已在一台 Windows x64 实机完成 release 构建、静默安装、启动建库和卸载冒烟。安装包大小为 `2,470,574` 字节，SHA256 为：
+v0.1.0-preview 提供三种 Windows x64 分发产物，并已在同一台 Windows 实机完成启动、静默安装和卸载冒烟：
 
-```text
-b76cbf404db3fb4268c4bc1da2f7cb462859434ef3af05502fde7affd9b8b97a
-```
+| 产物 | 适用场景 | SHA256 |
+| --- | --- | --- |
+| `MaimaiLab-v0.1.0-preview-windows-x64-user-setup.exe` | 当前用户安装，通常不需要管理员权限 | `a4ca71a0a1918177624e06de112a08c1c198a27787fc76ddc995a6c7d101fc99` |
+| `MaimaiLab-v0.1.0-preview-windows-x64-machine-setup.exe` | 安装到整机，供所有 Windows 账户使用，需要管理员权限 | `d20a1141be028ba34d341427ac2da0aebe8aae0f027b36d41cac6fb3a5175ad9` |
+| `MaimaiLab-v0.1.0-preview-windows-x64-portable.zip` | 免安装解压运行；数据仍在当前用户目录 | `9796e5b8577462ae6d74b59f144fc19685ba683dcd357877e40ec38d0fe43dbb` |
 
-该安装包尚未进行商业代码签名，首次运行可能出现未知发布者或 SmartScreen 提示；不要通过关闭系统安全机制来绕过风险。完整工具链排障与校验记录见 [`docs/QA_REPORT.md`](docs/QA_REPORT.md)。
+安装器包含简体中文/英文语言选择、MIT 许可页和 WebView2 引导程序。完整工具链排障、产物大小和测试记录见 [`docs/QA_REPORT.md`](docs/QA_REPORT.md)，分发与签名限制见 [`docs/WINDOWS_DISTRIBUTION.md`](docs/WINDOWS_DISTRIBUTION.md)。
+
+这些产物尚未进行商业代码签名，首次运行可能出现未知发布者或 SmartScreen 提示；不要通过关闭系统安全机制来绕过风险。自签名证书不能让公开用户的 Windows 自动信任应用。
 
 ## 测试与质量命令
 

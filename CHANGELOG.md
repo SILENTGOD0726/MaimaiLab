@@ -20,6 +20,9 @@
 - 五张生产构建浏览器走查截图。
 - GitHub Actions 前端与 Rust 检查工作流。
 - Windows x64 NSIS 安装包实机构建，以及静默安装、启动建库和卸载冒烟记录。
+- 当前用户安装包、整机所有用户安装包、免安装 ZIP 三种 Windows 分发产物。
+- 中英文安装界面、语言选择器、MIT 许可页、开始菜单文件夹和内嵌 WebView2 引导程序。
+- `docs/WINDOWS_DISTRIBUTION.md` Windows 分发、数据目录、校验值和代码签名说明。
 
 ### 修复
 

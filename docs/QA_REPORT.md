@@ -111,24 +111,40 @@ Tauri CLI 自动下载 NSIS 时，GitHub release 资源域名连接超时。改�
 - `nsis-3.zip`：SHA1 `057e83c7d82462ec394af76c87d06733605543d4`
 - `nsis_tauri_utils.dll`（`nsis_tauri_utils-v0.4.1`）：SHA1 `f99a50209a345185a84d34d0e5f66d04c75ff52f`
 
-最终产物：
+首轮最小 NSIS 产物：
 
 - 安装包：`MaimaiLab_0.1.0-preview_x64-setup.exe`
 - 大小：`2,470,574` 字节
 - SHA256：`b76cbf404db3fb4268c4bc1da2f7cb462859434ef3af05502fde7affd9b8b97a`
 - 独立主程序：`maimai-lab.exe`，`5,886,976` 字节
-- 主程序 SHA256：`2fa8ee76af87b0050b96a60282435cc87fa6f980a3faac6102eac2eec5d419eb`
 - Authenticode：`NotSigned`（未配置代码签名证书，属预期状态）
+
+分发增强后的最终产物：
+
+| 产物 | 大小（字节） | SHA256 |
+| --- | ---: | --- |
+| `MaimaiLab-v0.1.0-preview-windows-x64-user-setup.exe` | 4,368,520 | `a4ca71a0a1918177624e06de112a08c1c198a27787fc76ddc995a6c7d101fc99` |
+| `MaimaiLab-v0.1.0-preview-windows-x64-machine-setup.exe` | 4,368,680 | `d20a1141be028ba34d341427ac2da0aebe8aae0f027b36d41cac6fb3a5175ad9` |
+| `MaimaiLab-v0.1.0-preview-windows-x64-portable.zip` | 2,973,990 | `9796e5b8577462ae6d74b59f144fc19685ba683dcd357877e40ec38d0fe43dbb` |
+
+增强配置包括：
+
+- 当前用户版默认安装到用户目录，不需要管理员权限。
+- 整机版通过 `--config` 将 `bundle.windows.nsis.installMode` 覆盖为 `perMachine`，面向整机所有账户，安装时需要管理员权限。
+- NSIS 语言包含简体中文和英文，并显示语言选择器。
+- 加入 MIT 许可页、统一开始菜单文件夹 `MaimaiLab`。
+- WebView2 使用 `embedBootstrapper`，安装包内嵌微软引导程序；在缺少 WebView2 的机器上仍需联网完成运行时安装。完全离线安装需改用约 127 MB 级的 `offlineInstaller` 模式，本次未采用。
+- 免安装 ZIP 内含 `MaimaiLab.exe`、LICENSE 和中文使用说明；数据库仍写入 `%LOCALAPPDATA%\net.maimailab.desktop`，不是随 EXE 迁移数据库的严格 U 盘便携版。
 
 安装后冒烟：
 
 1. 直接启动 release 主程序，进程保持响应，工作集约 `89.3 MB`，WebView2 用户数据目录和 SQLite 数据库均创建。
 2. 数据库路径为 `%LOCALAPPDATA%\net.maimailab.desktop\maimailab\maimailab.db`。
-3. 使用 NSIS 静默参数 `/S /D=<隔离目录>` 安装成功，退出码 `0`。
-4. 从安装目录启动 `maimai-lab.exe`，进程保持响应。
-5. 执行 `uninstall.exe /S` 后安装目录被清除。
+3. 首轮 NSIS 包使用静默参数 `/S /D=<隔离目录>` 安装、启动和卸载成功。
+4. 分发增强后的 `user-setup.exe` 与 `machine-setup.exe` 均分别完成静默安装、安装目录内应用启动和静默卸载，退出码为 `0`，卸载后隔离目录被清除。
+5. 免安装 ZIP 解压后的 `MaimaiLab.exe` 启动验证通过。
 
-以上是本机安装/启动/卸载冒烟，不代表覆盖所有 Windows 版本、杀毒软件、企业权限策略或自动更新链路。
+以上是本机 x64 安装/启动/卸载冒烟，不代表覆盖所有 Windows 版本、ARM64 原生构建、32 位系统、杀毒软件、企业权限策略或自动更新链路。安装包未进行商业代码签名，SmartScreen 与企业信誉仍需受信任证书和下载量积累；不能用自签名证书伪装成公开可信发布者。
 
 ## 2. 浏览器走查与截图
 
