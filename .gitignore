@@ -18,6 +18,8 @@ screenshots/
 recordings/
 logs/
 *.log
+divingfish-oauth.json
+divingfish-oauth.json.tmp
 .DS_Store
 Thumbs.db
 .idea/

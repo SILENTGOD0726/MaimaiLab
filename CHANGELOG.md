@@ -2,7 +2,41 @@
 
 本项目版本号遵循预览阶段实际完成度；日期为 UTC+8。
 
-## 0.1.2-preview — 2026-12-28（当前推荐交付版）
+## 0.1.3-preview — 2026-12-28（当前推荐交付版）
+
+本版本基于 6 路并行代码审计产物，由主线逐条对照真实源码核实后落地（3 项审计报告条目经核实属于误报或 0.1.2 已修复问题，未返工；其余确认真缺陷全部修复）。**取代 v0.1.2-preview**，0.1.2 已交付目录保留不变。
+
+### 水鱼同步与匹配修复
+
+- **水鱼 DX `song_id` +10000 命名空间偏移**：水鱼 DX 记录 `song_id = LXNS 基础 ID + 10000`（如 `10030` ↔ LXNS `30`；`11422` ↔ LXNS `1422`）。新增 `find_divingfish_chart`：先走水鱼 DX 偏移映射 `df_dx_offset_map` 并做曲名兼容校验（水鱼曲名或占位标题与曲名库交叉核验），再走直查/标题唯一匹配。实测此前未匹配的 `11422` 现已正确绑定到 LXNS `1422` 的 DX 谱面。
+- **更正 0.1.2 关于“3 条未匹配均为 LXNS 未收录”的说法**：0.1.2 遗留的 3 条未匹配行实际包含 `11422`（2 条，LXNS `1422` 有 DX 谱面，但其曲名为全角空格 `U+3000`，旧标题兜底因此失败）和 `11639`（1 条，对应基础 ID `1639`，曲名 `Burn My Soul`）。0.1.3 真号复测确认未匹配从 **3 降为 1**，唯一剩余的 `11639`（基础 `1639`）才确实不在当前 LXNS 曲库快照中。
+- **宴会场命名空间加固**：`is_divingfish_utage` 新增 `song_id >= 100000` 水鱼宴会 ID 区段识别（当前 LXNS 普通曲最大 ID 为 2025，≥100000 条目全部为宴会曲），即便宴会场无 `?` 且 `type="DX"`、达成率超 101% 也在达成率校验前排除；测试合成普通曲哨兵改用 `19999`。
+- **`unresolved` 口径修正**：返回值与 `sync_runs.unresolved_count` 改为事务内 SQL 实查 `chart_id IS NULL` 的最终未匹配剩余数（前端文案改为“仍未匹配”），不再把已回填行重复计入。
+- **脏行与 `null` 防御**：JSON `"song_id": null` 不再被转成字符串 `"null"`；缺有效 `song_id` 且曲名为空、或 `dxScore < 0` 明确报行错误；曲名优先取非空白 `record.title`，其次非空白 LXNS 曲名（过滤纯全角空格），最后兜底 `水鱼曲目 ID <ext>`。
+- **rebind 占位标题修复与加固**：rebind 不把占位串（`水鱼曲目 ID …`、`水鱼 #…`、`LXNS #…`）当作真实曲名做一致性过滤，并在绑定成功后把占位标题自动更新为曲库正式曲名；匹配顺序对水鱼行限定在 `df_dx_offset_map` → `direct_map`（均校验曲名兼容）→ 唯一标题匹配，防止跨命名空间盲绑。
+
+### 令牌与断开安全
+
+- `divingfish_disconnect` 现在获取 `busy` 互斥（同步/授权进行中拒绝并发断开）并进入 `token_lock`，设置取消标志；**先删除本地 `divingfish-oauth.json` 及残留 `.tmp` 文件，再尽力向水鱼服务端发起 revoke**，避免同步/刷新途中后台把新 refresh_token 重新写回磁盘的竞态；结束后复位取消标志。
+- `run_oauth` 首次拿到令牌落盘同样持有 `token_lock` 并检查取消标志；`divingfish_sync_now` 启动同步前清除残留取消标志。
+
+### 导入、字典表、UI 与合规
+
+- **手动导入同名异曲防误绑**：`find_or_create_chart` 对同名多候选在传入非空 `artist` 时优先按歌手精确匹配收窄，**仅当最终候选恰好 1 个才复用**，否则新建本地待定谱面隔离。
+- **导入去重事件字段**：`import_in_tx` 去重条件补入 `external_event_id`（双方均非空时必须一致），避免不同来源/事件同分被误去重。
+- **字典表预播种**：`open_database` 每次迁移后 `ensure_provider_dictionary` 以 `INSERT OR IGNORE` 写入 `provider_lxns` / `provider_divingfish`（非演示数据库打开后 `providers` 不再为空，`provider_accounts` 外键可用）；`seed_demo` 同步改为 `INSERT OR IGNORE` 防 UNIQUE 冲突。
+- **UI 完善**：成绩表“来源”下拉新增“水鱼”筛选项，来源标签显示中文；水鱼卡片补充关闭成绩掩码、最佳快照无游玩时间、提升追加新观察、DX +10000 自动对齐提示。
+- **许可证随包分发**：新增 `src-tauri/resources/THIRD_PARTY_NOTICES.txt`（按 `cargo metadata` SPDX 标识与 npm license 字段去重生成，235,909 B），通过 `bundle.resources` 映射进安装目录与便携包；`NOTICE` 指向该文件；`.gitignore` 排除 `divingfish-oauth.json` 与 `.tmp`。
+- 版本号统一为 `0.1.3-preview`。0.1.0 与 0.1.1 继续废止，0.1.2 被 0.1.3 取代。
+
+### 验证与已知限制
+
+- Windows `cargo test --lib` **14/14** 通过（新增断开离线清文件、DX 偏移/脏行/区段规则、同名多曲不误绑 3 项单测）；Linux `scripts/verify_core.sh` **8 项单测 + 12 项集成测试全部通过**（集成测试额外抓出并修复了占位标题阻断回填问题）；Windows 与 Linux 前端 `tsc --noEmit` 及 Vitest **13/13** 均通过。
+- 0.1.3 三类 Windows 包静默安装/启动 13 秒响应/卸载清理全部通过，安装目录与便携包均含 `THIRD_PARTY_NOTICES.txt`。
+- **0.1.3 正式 release 二进制真号 OAuth 复测通过**（隔离 `MAIMAILAB_DB_PATH`）：真实 LXNS 曲库 1,376 首 / 5,621 谱面落库；Edge 授权成功，同步 `status=success`，新增 **1,908**、宴会场排除 **38**、字段错误 **0**、仍未匹配 **1**（`11639` / `Burn My Soul`），与数据库实查 `chart_id IS NULL` 计数一致；`11422` 自动对齐 LXNS `1422`；令牌独立落盘且 access/refresh token 字节均不在 SQLite 中出现；点击断开撤销后本地令牌文件删除、无残留临时文件、1,908 条本地成绩保留。测试后临时库与令牌已全部清理，默认数据库 `profiles=0、divingfish 成绩=0` 零污染。
+- **记录的已知限制（留待后续版本，未在本版大改）**：CSV 与水鱼跨来源哈希不互通导致同谱面观察行并存（B50 按 `chart_id` 取最佳值不受影响，仅观察列表条数可能增加）；多进程同时首次启动 v1→v2 迁移存在 TOCTOU 竞争窗口；程序崩溃可能遗留 `sync_runs.status='running'` 行；概览 `latestSync` 未按当前档案过滤；备份还原对 `chart_id` 的处理依赖重新匹配；手动录入极快双击防重与 960×640 窄窗口 `.grid.cols-2` 双列挤压属低优先级打磨项。
+
+## 0.1.2-preview — 2026-12-28（历史版本，已被 0.1.3-preview 取代）
 
 ### 新增
 
@@ -27,7 +61,7 @@
 - 版本号统一升级至 `0.1.2-preview`（`package.json`、`Cargo.toml`、`tauri.conf.json`、UA/前端版本卡片）。
 - `bundle.resources` 映射 `resources/WebView2Loader.dll` → 安装根目录 `WebView2Loader.dll`，确保 GNU 构建的 NSIS 安装包启动不缺 DLL（`0xC0000135` 根因修复，含在 v0.1.1 并延续验证）。
 - 文档全部更新至 v0.1.2；5 张 `docs/screenshots/` 配图全部替换为正式 release 程序实机 1920×1080 / 960×640 高清截图（昵称使用“演示档案”，不含个人隐私）。
-- **废止声明**：`v0.1.0-preview`（P0 二次启动崩溃等）与中间测试版 `v0.1.1-preview`（无水鱼 OAuth、宴会场分类未修复）均不建议分发使用，请统一使用 `0.1.2-preview`。
+- **废止声明**：`v0.1.0-preview`（P0 二次启动崩溃等）与中间测试版 `v0.1.1-preview`（无水鱼 OAuth、宴会场分类未修复）均不建议分发使用，请统一使用 `0.1.3-preview`。
 
 ## 0.1.1-preview — 2026-12-28（中间修复版，已被 0.1.2-preview 取代）
 

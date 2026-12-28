@@ -341,6 +341,7 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
           </div>
           <p className="hint">官方 OAuth 授权，不索取水鱼密码、Cookie 或 Import-Token，也不具备上传/修改水鱼成绩权限。程序会自动打开浏览器（优先 Edge）完成授权并监听本机 127.0.0.1 随机端口回调，随后拉取全量成绩在本地重算 B50。</p>
           <p className="hint">令牌仅保存在本机数据库同目录的独立文件 <code>divingfish-oauth.json</code> 中（访问令牌约 15 分钟过期，程序在互斥锁内自动刷新并先落盘轮换后的 refresh token）；绝不写入数据库、备份或导出文件。若你在水鱼网页开启了“成绩掩码”或未同意查分器用户协议，结果会受官方策略限制。</p>
+          <p className="hint">同步前请确认水鱼查分器设置已关闭“成绩掩码”（开启时官方接口会返回掩码值而非真实成绩）。水鱼接口返回的是各谱面最佳成绩快照、不含游玩时间；再次同步会把提升后的成绩作为新观察追加（B50 自动取该谱面最高值），因此成绩列表的观察条数可能增长。已支持水鱼 DX song_id（基础 ID + 10000）与 LXNS 谱面自动对齐。</p>
           <div className="actions" style={{ flexWrap: 'wrap' }}>
             <button className="btn primary" disabled={!!busy} onClick={onDivingFishConnect}>{busy === 'df-connect' ? '等待浏览器授权…' : (dfStatus?.connected ? '重新授权并同步' : '连接水鱼并同步')}</button>
             {dfStatus?.connected && <button className="btn" disabled={!!busy} onClick={onDivingFishSync}>{busy === 'df-sync' ? '同步中…' : '一键同步已授权成绩'}</button>}
@@ -350,7 +351,7 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
           {dfReport && <div className="notice" style={{ marginTop: 12 }}>
             <div>{formatDivingFishSyncMessage(dfReport)}</div>
             {dfReport.errors.length > 0 && <ul style={{ margin: '6px 0 0 18px' }}>{dfReport.errors.slice(0, 5).map((e) => <li key={e.row} className="hint">第 {e.row} 条：{e.message}</li>)}</ul>}
-            {dfReport.unresolved > 0 && <p className="hint" style={{ marginBottom: 0 }}>存在未匹配谱面：请先在下方导入/刷新 LXNS 曲库（水鱼 song_id 与 LXNS 曲目 ID 对齐后可自动回填）。</p>}
+            {dfReport.unresolved > 0 && <p className="hint" style={{ marginBottom: 0 }}>仍存在未匹配谱面：可先在下方导入/刷新 LXNS 曲库；补齐后自动按 DX ID 偏移或唯一同名谱面回填，同名多曲不会强行猜测。</p>}
           </div>}
           <p className="hint" style={{ marginBottom: 0 }}>提示：每天授权读取有官方配额（每位用户每日额度有限，具体以官方限制为准），请勿连续高频点击；授权码 60 秒内有效，超时未回调可点取消后重试。</p>
         </Card>

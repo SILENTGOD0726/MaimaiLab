@@ -141,7 +141,7 @@ function ScoreDetail({ score }: { score: ScoreRow }) {
       <dt>定数</dt><dd>{formatConstant(score.constantX10)}</dd>
       <dt>DX 分</dt><dd>{score.dxScore ?? '未提供'}</dd>
       <dt>FC / FS</dt><dd>{[score.fc, score.fs].filter(Boolean).join(' / ') || '未提供'}</dd>
-      <dt>来源</dt><dd><Tag>{score.sourceKind}</Tag></dd>
+      <dt>来源</dt><dd><Tag>{({ manual: "手动", csv: "CSV", json: "JSON", migration: "备份恢复", lxns: "LXNS", divingfish: "水鱼", demo: "演示" } as Record<string, string>)[score.sourceKind] ?? score.sourceKind}</Tag></dd>
       <dt>游玩时间</dt><dd>{formatDate(score.playedAt)}</dd>
       <dt>B50 分组</dt><dd>{score.b50Group === 'old' ? '旧曲组' : score.b50Group === 'new' ? '新曲组' : score.b50Group === 'excluded' ? '不参与 B50（宴/禁用）' : '未知，不猜 SD/DX'}</dd>
     </dl>
@@ -263,7 +263,7 @@ export function ScoresPage({ bundle, onBundle, notify }: PageProps) {
           <input className="input" placeholder="搜索曲名" value={q} onChange={(e) => { setQ(e.target.value); setPage(1) }} />
           <select className="input" value={diff} onChange={(e) => { setDiff(e.target.value); setPage(1) }}>{DIFF_OPTIONS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select>
           <select className="input" value={source} onChange={(e) => { setSource(e.target.value); setPage(1) }}>
-            <option value="">全部来源</option><option value="manual">手动</option><option value="csv">CSV</option><option value="json">JSON</option><option value="migration">备份恢复</option><option value="lxns">LXNS</option><option value="demo">演示</option>
+            <option value="">全部来源</option><option value="manual">手动</option><option value="csv">CSV</option><option value="json">JSON</option><option value="migration">备份恢复</option><option value="lxns">LXNS</option><option value="divingfish">水鱼</option><option value="demo">演示</option>
           </select>
           <span className="hint">共 {rows.length} 条匹配</span>
           <span />

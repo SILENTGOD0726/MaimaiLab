@@ -1,4 +1,4 @@
-# Windows 分发说明 · v0.1.2-preview
+# Windows 分发说明 · v0.1.3-preview
 
 更新时间：2026-12-28
 
@@ -11,19 +11,21 @@
    - machine setup：`d20a1141be028ba34d341427ac2da0aebe8aae0f027b36d41cac6fb3a5175ad9`
    - portable zip：`9796e5b8577462ae6d74b59f144fc19685ba683dcd357877e40ec38d0fe43dbb`
    - 旧源码 zip：`9d995c91fce309b0031472cca3a111850dec5522c21968f95a4a125bce0dd901`
-2. `v0.1.1-preview`：内部中间验证版，修复了二次启动与 IPC，但未包含水鱼 OAuth 正式接入，也未修复水鱼宴会场误判，不对外分发，统一以 v0.1.2-preview 取代。
+2. `v0.1.1-preview`：内部中间验证版，修复了二次启动与 IPC，但未包含水鱼 OAuth 正式接入，也未修复水鱼宴会场误判，不对外分发，统一以 v0.1.3-preview 取代。
+
+> 历史版本说明：`v0.1.2-preview` 曾完成水鱼 OAuth 初版接入，但因 DX `+10000` 命名空间偏移与断开竞态等问题已被 `v0.1.3-preview` 取代；其原交付目录 `MaimaiLab-v0.1.2-preview` 保留未动、哈希不变，请勿再作为首选分发。
 
 ## 2. 产物选择与安装边界
 
 | 文件 | 安装范围 | 管理员权限 | 适用情况 |
 | --- | --- | --- | --- |
-| `MaimaiLab-v0.1.2-preview-windows-x64-user-setup.exe` | 当前 Windows 用户（`currentUser`） | 通常不需要 | **个人电脑默认推荐** |
-| `MaimaiLab-v0.1.2-preview-windows-x64-machine-setup.exe` | 整机所有用户（`perMachine`） | 需要 | 公用电脑或全账户软件分发 |
-| `MaimaiLab-v0.1.2-preview-windows-x64-portable.zip` | 不安装，解压运行 `MaimaiLab.exe` | 不需要 | 临时试用；数据库仍默认写当前用户 `%LOCALAPPDATA%` |
-| `MaimaiLab-v0.1.2-preview-source.zip` | 完整源码（不含 `node_modules`/`target`/`.git`/任何测试数据库或令牌） | 不需要 | 开发者自行构建审计 |
+| `MaimaiLab-v0.1.3-preview-windows-x64-user-setup.exe` | 当前 Windows 用户（`currentUser`） | 通常不需要 | **个人电脑默认推荐** |
+| `MaimaiLab-v0.1.3-preview-windows-x64-machine-setup.exe` | 整机所有用户（`perMachine`） | 需要 | 公用电脑或全账户软件分发 |
+| `MaimaiLab-v0.1.3-preview-windows-x64-portable.zip` | 不安装，解压运行 `MaimaiLab.exe` | 不需要 | 临时试用；数据库仍默认写当前用户 `%LOCALAPPDATA%` |
+| `MaimaiLab-v0.1.3-preview-source.zip` | 完整源码（不含 `node_modules`/`target`/`.git`/任何测试数据库或令牌） | 不需要 | 开发者自行构建审计 |
 
 - 仅提供 **Windows x64** 原生构建；ARM64 Windows x64 模拟未实测，不支持 32 位 Windows。
-- **安装目录内容**：安装器安装的主程序名是 **`maimai-lab.exe`**（不是 `MaimaiLab.exe`），同目录必定带 **`WebView2Loader.dll`** 与 `uninstall.exe`。便携包内主程序手动命名为 `MaimaiLab.exe` 并附 `WebView2Loader.dll`、`LICENSE`、`使用说明.txt`。
+- **安装目录内容**：安装器安装的主程序名是 **`maimai-lab.exe`**（不是 `MaimaiLab.exe`），同目录必定带 **`WebView2Loader.dll`**、**`THIRD_PARTY_NOTICES.txt`** 与 `uninstall.exe`。便携包内主程序命名为 `MaimaiLab.exe`，并附 `WebView2Loader.dll`、`THIRD_PARTY_NOTICES.txt`、`使用说明.txt`（共 4 个文件）。
 - **不要混装当前用户版与整机版**：两者 identifier 相同（`net.maimailab.desktop`），切换安装范围前先在“应用和功能”卸载旧版。卸载一般不删除 `%LOCALAPPDATA%` 数据目录，升级前建议关闭应用并额外复制 `.db` 或在应用内导出备份。
 - 安装器含中英文语言选择、MIT 许可页、开始菜单项，并内嵌 WebView2 引导程序（目标机缺 WebView2 Runtime 时需联网下载，Win11 通常预装）。
 
@@ -34,7 +36,7 @@
 水鱼令牌：  %LOCALAPPDATA%\net.maimailab.desktop\maimailab\divingfish-oauth.json
 ```
 
-- 从 `0.1.0-preview` 的 v1 schema 旧库首次启动 v0.1.2-preview 时，会先在同目录生成 `maimailab-pre-0002-backup-*.db`（SQLite `VACUUM INTO` 一致性备份），再升级到 schema v2；升级只执行一次，后续反复关闭重开不重跑。
+- 从 `0.1.0-preview` 的 v1 schema 旧库首次启动 0.1.3-preview 时，会先在同目录生成 `maimailab-pre-0002-backup-*.db`（SQLite `VACUUM INTO` 一致性备份），再升级到 schema v2；升级只执行一次，后续反复关闭重开不重跑。
 - **水鱼令牌安全边界**：`divingfish-oauth.json` 是明文 JSON（含 refresh_token），权限继承当前用户 `%LOCALAPPDATA%` 目录 ACL；不进入 SQLite、settings、备份或导出文件。卸载应用默认不会删除该文件，若不再需要水鱼同步，建议先在应用内点「断开并撤销授权」再卸载，或手动删除该文件。
 - 便携包若想数据随 U 盘携带，启动前设置进程环境变量 `MAIMAILAB_DB_PATH=<目标路径>`（令牌也会保存在该数据库所在目录）。
 
@@ -47,17 +49,17 @@
 ## 5. 本版 SHA256（真实构建产物）
 
 ```text
-7f728f8d41575044e4124d1857d52621af853a68e696135da341409d6438125a  MaimaiLab-v0.1.2-preview-windows-x64-user-setup.exe
-00cc32f1e1b17f98281b5bd43e65d1efe72beecbc5a70a391fd6ad0f8016a867  MaimaiLab-v0.1.2-preview-windows-x64-machine-setup.exe
-0ae4993b1203c52b4f0d66a6fd58c690f3f6a6ebfe895242811b6c2bd9e7e57b  MaimaiLab-v0.1.2-preview-windows-x64-portable.zip
+7b00636f3c6691d55fe6ab083fd57e6bbee9000e9b458b93383c94eb102b753a  MaimaiLab-v0.1.3-preview-windows-x64-user-setup.exe
+3c98c3797b80e03b6102cd168b37fbc903d84a5c1cb9901bcae1f8c196f82a49  MaimaiLab-v0.1.3-preview-windows-x64-machine-setup.exe
+0b948624c43b85e943367d13bd8ddb5fb5d301a822ad6b15bf91d0e7973bbba1  MaimaiLab-v0.1.3-preview-windows-x64-portable.zip
 ```
 
-源码 ZIP 哈希见交付目录 `SHA256SUMS.txt`（源码 ZIP 内的本文档不写自身压缩包哈希，避免打包后内容改变哈希的循环引用）。三者大小分别为 4,618,730 B、4,619,186 B、3,224,703 B。
+源码 ZIP 哈希见交付目录 `SHA256SUMS.txt`（源码 ZIP 内的本文档不写自身压缩包哈希，避免打包后内容改变哈希的循环引用）。三者大小分别为 4,647,489 B、4,647,225 B、3,266,069 B。
 
 校验方法（PowerShell）：
 
 ```powershell
-Get-FileHash .\MaimaiLab-v0.1.2-preview-windows-x64-user-setup.exe -Algorithm SHA256
+Get-FileHash .\MaimaiLab-v0.1.3-preview-windows-x64-user-setup.exe -Algorithm SHA256
 Get-Content .\SHA256SUMS.txt
 ```
 
@@ -80,8 +82,8 @@ npx tauri build --bundles nsis
 npx tauri build --bundles nsis --config "{\"bundle\":{\"windows\":{\"nsis\":{\"installMode\":\"perMachine\"}}}}"
 ```
 
-- NSIS 原始输出：`src-tauri/target/release/bundle/nsis/MaimaiLab_0.1.2-preview_x64-setup.exe`（每次构建会覆盖同名文件，请构建一个拷出一个）。
-- 便携 ZIP：将 `src-tauri/target/release/maimai-lab.exe` 重命名为 `MaimaiLab.exe`，与 `target/release/WebView2Loader.dll`、`LICENSE`、UTF-8 BOM 编码的 `使用说明.txt` 放在一起，使用支持 UTF-8 文件名标志的工具（如 Python `zipfile`）压缩，避免 PowerShell `Compress-Archive` 中文文件名乱码。
+- NSIS 原始输出：`src-tauri/target/release/bundle/nsis/MaimaiLab_0.1.3-preview_x64-setup.exe`（每次构建会覆盖同名文件，请构建一个拷出一个）。
+- 便携 ZIP：将 `src-tauri/target/release/maimai-lab.exe` 重命名为 `MaimaiLab.exe`，与 `src-tauri/resources/WebView2Loader.dll`、`src-tauri/resources/THIRD_PARTY_NOTICES.txt`、UTF-8 BOM 编码的 `使用说明.txt` 放在一起（共 4 个文件），使用支持 UTF-8 文件名标志的工具（如 Python `zipfile`）压缩，避免 PowerShell `Compress-Archive` 中文文件名乱码。
 
 ### 本项目构建机验证过的 GNU 工具链备注
 

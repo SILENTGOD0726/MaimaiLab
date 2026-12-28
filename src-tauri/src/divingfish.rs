@@ -19,7 +19,7 @@ const ISSUER_ROOT: &str = "https://auth.diving-fish.com";
 pub const DIVINGFISH_CLIENT_ID: &str = "22c9bec89eb7f742a68f8f37ee4e88b7";
 const RECORDS_URL: &str = "https://www.diving-fish.com/api/maimaidxprober/player/records";
 const OAUTH_SCOPE: &str = "openid prober.records.read";
-const USER_AGENT: &str = "MaimaiLab/0.1.2-preview (+divingfish-oauth-public-client)";
+const USER_AGENT: &str = "MaimaiLab/0.1.3-preview (+divingfish-oauth-public-client)";
 
 pub struct DivingFishInner {
     pub token_path: PathBuf,
@@ -428,7 +428,13 @@ fn run_oauth(inner: &DivingFishInner) -> Result<Value, String> {
         ],
     )?;
     let tf = token_from_value(&value, "", OAUTH_SCOPE)?;
-    save_token_file(&inner.token_path, &tf)?;
+    {
+        let _guard = inner.token_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.cancel.load(Ordering::SeqCst) {
+            return Err("授权已取消，令牌未写入本地".into());
+        }
+        save_token_file(&inner.token_path, &tf)?;
+    }
     Ok(json!({
         "scope": tf.scope,
         "expiresAt": DateTime::<Utc>::from_timestamp(tf.expires_at, 0).map(|d| d.to_rfc3339()),
@@ -595,6 +601,7 @@ pub async fn divingfish_sync_now(
         return Err("已有水鱼授权或同步任务正在进行中，请勿重复点击。".into());
     }
     let _busy_guard = BusyGuard(&state.0.busy);
+    state.0.cancel.store(false, Ordering::SeqCst);
     let inner = state.0.clone();
     let body = tauri::async_runtime::spawn_blocking(move || fetch_records(&inner))
         .await
@@ -618,18 +625,43 @@ pub async fn divingfish_cancel_oauth(
 pub async fn divingfish_disconnect(
     state: State<'_, DivingFishState>,
 ) -> Result<Value, String> {
+    // 与授权/同步共用 busy 互斥，防止“同步刷新刚完成又把新 refresh token 写回磁盘，但 UI 已显示断开”的竞态。
+    if state.0.busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+        return Err("当前有水鱼授权或同步任务正在进行中，请等待完成或先点击取消授权后再断开。".into());
+    }
+    let _busy_guard = BusyGuard(&state.0.busy);
+    state.0.cancel.store(true, Ordering::SeqCst);
     let inner = state.0.clone();
-    tauri::async_runtime::spawn_blocking(move || -> Result<Value, String> {
-        let mut remote_revoked = false;
-        let mut note = "本地令牌已清除".to_string();
-        if let Some(tf) = load_token_file(&inner.token_path) {
+    let result = tauri::async_runtime::spawn_blocking(move || perform_disconnect(&inner))
+        .await
+        .map_err(|e| format!("断开水鱼任务异常: {e}"));
+    state.0.cancel.store(false, Ordering::SeqCst);
+    result?
+}
+
+fn perform_disconnect(inner: &DivingFishInner) -> Result<Value, String> {
+    // token_lock 保证与 ensure_valid_access_token / refresh_after_401 的写盘互斥；
+    // 先删本地文件再尝试远端撤销：即使断网或远端超时，本机也确定处于已清除状态。
+    let _guard = inner.token_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let tf = load_token_file(&inner.token_path);
+    if inner.token_path.exists() {
+        fs::remove_file(&inner.token_path).map_err(|e| format!("删除本地令牌文件失败: {e}"))?;
+    }
+    let tmp_path = inner.token_path.with_extension("json.tmp");
+    if tmp_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    let mut remote_revoked = false;
+    let mut note = "本地令牌已清除".to_string();
+    if let Some(tf) = tf {
+        let (tok, hint) = if !tf.refresh_token.is_empty() {
+            (tf.refresh_token, "refresh_token")
+        } else {
+            (tf.access_token, "access_token")
+        };
+        if !tok.is_empty() {
             if let Ok(client) = http_client(10) {
                 if let Ok(endpoints) = discover(&client) {
-                    let (tok, hint) = if !tf.refresh_token.is_empty() {
-                        (tf.refresh_token.clone(), "refresh_token")
-                    } else {
-                        (tf.access_token.clone(), "access_token")
-                    };
                     let resp = client.post(&endpoints.revocation_endpoint)
                         .form(&[("token", tok.as_str()), ("token_type_hint", hint), ("client_id", DIVINGFISH_CLIENT_ID)])
                         .send();
@@ -641,21 +673,41 @@ pub async fn divingfish_disconnect(
                         Ok(r) => note = format!("本地令牌已清除，远端撤销接口返回 HTTP {}，也可在水鱼账号设置页手动撤销", r.status().as_u16()),
                         Err(e) => note = format!("本地令牌已清除，但远端撤销请求失败（网络原因），可在水鱼账号设置页手动撤销：{e}"),
                     }
+                } else {
+                    note = "本地令牌已清除（无法连接授权服务器，远端撤销未完成；可在水鱼账号设置页手动撤销）".into();
                 }
             }
         }
-        if inner.token_path.exists() {
-            fs::remove_file(&inner.token_path).map_err(|e| format!("删除本地令牌文件失败: {e}"))?;
-        }
-        Ok(json!({ "disconnected": true, "remoteRevoked": remote_revoked, "message": note }))
-    })
-    .await
-    .map_err(|e| format!("断开水鱼任务异常: {e}"))?
+    }
+    Ok(json!({ "disconnected": true, "remoteRevoked": remote_revoked, "message": note }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disconnect_removes_token_and_tmp_files_offline() {
+        let dir = std::env::temp_dir().join(format!("df-disc-test-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("divingfish-oauth.json");
+        let tf = TokenFile {
+            access_token: "".into(), refresh_token: "".into(), expires_at: 1, scope: "".into(), saved_at: 0,
+        };
+        save_token_file(&path, &tf).unwrap();
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, b"leftover-tmp").unwrap();
+        let inner = DivingFishInner {
+            token_path: path.clone(), busy: AtomicBool::new(false),
+            cancel: AtomicBool::new(false), token_lock: Mutex::new(()),
+        };
+        let res = perform_disconnect(&inner).unwrap();
+        assert_eq!(res["disconnected"], true);
+        assert!(!path.exists(), "本地令牌文件应被删除");
+        assert!(!tmp_path.exists(), "残留临时令牌文件应被一并清理");
+        assert!(!inner.busy.load(Ordering::SeqCst));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn pkce_rfc7636_vector_and_length() {

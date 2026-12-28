@@ -71,8 +71,20 @@ pub fn open_database(path: &Path) -> DbResult<Connection> {
         .map_err(|e| format!("设置 busy_timeout 失败: {e}"))?;
     backup_before_pending_migration(&conn, path)?;
     migrate(&conn)?;
+    ensure_provider_dictionary(&conn)?;
     recompute_all_groups(&conn)?;
     Ok(conn)
+}
+
+/// providers 字典表原先只在演示数据播种中插入，真实（非 demo）档案外键指向它是会失败的。
+/// 每次打开数据库幂等补齐字典项；seed_demo 相应改为 INSERT OR IGNORE 兼容预播种。
+fn ensure_provider_dictionary(conn: &Connection) -> DbResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO providers(id,name,config_schema_version,created_at)
+         VALUES ('provider_lxns','LXNS',1,?1),('provider_divingfish','Diving-Fish',1,?1)",
+        params![now()],
+    )?;
+    Ok(())
 }
 
 fn backup_before_pending_migration(conn: &Connection, db_path: &Path) -> DbResult<()> {
@@ -220,7 +232,7 @@ pub fn seed_demo(conn: &Connection) -> DbResult<String> {
     )
     .map_err(|e| e.to_string())?;
     tx.execute(
-        "INSERT INTO providers(id,name,config_schema_version,created_at)
+        "INSERT OR IGNORE INTO providers(id,name,config_schema_version,created_at)
          VALUES ('provider_lxns','LXNS',1,?1),('provider_divingfish','Diving-Fish',1,?1)",
         params![ts],
     )
@@ -557,16 +569,35 @@ fn find_or_create_chart(
         return Ok((None, false));
     }
     let normalized = normalize_title(title);
-    let existing: Option<String> = tx
-        .query_row(
-            "SELECT c.id FROM charts c JOIN songs s ON s.id=c.song_id
-             WHERE s.normalized_title=?1 AND c.chart_type=?2 AND c.difficulty_index=?3 AND c.server='CN'
-             ORDER BY (c.origin_version IS NOT NULL) DESC, c.updated_at DESC LIMIT 1",
-            params![normalized, chart_type, difficulty],
-            |r| r.get(0),
+    let mut stmt = tx
+        .prepare(
+            "SELECT c.id, COALESCE(s.artist,'') FROM charts c JOIN songs s ON s.id=c.song_id
+             WHERE s.normalized_title=?1 AND c.chart_type=?2 AND c.difficulty_index=?3 AND c.server='CN'",
         )
-        .optional()
         .map_err(|e| e.to_string())?;
+    let mut candidates: Vec<(String, String)> = stmt
+        .query_map(params![normalized, chart_type, difficulty], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    // 同名多曲时优先按导入提供的 artist 精确缩小；仍无法收敛到唯一候选时不瞎猜（避免 Link/TRUST 误绑）。
+    if let Some(artist_key) = artist.map(str::trim).filter(|s| !s.is_empty()).map(|a| a.to_lowercase()) {
+        let by_artist: Vec<(String, String)> = candidates
+            .iter()
+            .filter(|(_, a)| a.trim().to_lowercase() == artist_key)
+            .cloned()
+            .collect();
+        if !by_artist.is_empty() {
+            candidates = by_artist;
+        }
+    }
+    let existing: Option<String> = if candidates.len() == 1 {
+        Some(candidates[0].0.clone())
+    } else {
+        None
+    };
     if let Some(id) = existing {
         return Ok((Some(id), false));
     }
@@ -684,9 +715,11 @@ fn import_in_tx(
                             AND achievement_1e4=?6 AND COALESCE(played_at,'')=COALESCE(?7,'')
                             AND COALESCE(dx_score,-1)=COALESCE(?8,-1) AND COALESCE(fc,'')=COALESCE(?9,'')
                             AND COALESCE(fs,'')=COALESCE(?10,'')
+                            AND (COALESCE(external_event_id,'')='' OR COALESCE(?11,'')=''
+                                 OR COALESCE(external_event_id,'')=COALESCE(?11,''))
                         )
                     ) LIMIT 1",
-                    params![profile_id, hash, title, chart_type, difficulty, achievement, played_at, input.dx_score, fc, fs],
+                    params![profile_id, hash, title, chart_type, difficulty, achievement, played_at, input.dx_score, fc, fs, event_id],
                     |r| r.get(0),
                 )
                 .optional()
@@ -1430,6 +1463,12 @@ fn upsert_lxns_chart(
     Ok(())
 }
 
+// 未匹配时写入的占位串（如 "水鱼曲目 ID 777"）不是真实曲名，rebind 匹配时不能拿它做曲名一致性过滤。
+fn is_placeholder_song_title(title: &str) -> bool {
+    let t = title.trim();
+    t.starts_with("水鱼曲目 ID ") || t.starts_with("水鱼 #") || t.starts_with("LXNS #")
+}
+
 fn rebind_unmatched_scores_tx(tx: &rusqlite::Transaction<'_>) -> DbResult<usize> {
     let mut title_map = std::collections::HashMap::<(String, String, i64), Vec<String>>::new();
     {
@@ -1454,12 +1493,15 @@ fn rebind_unmatched_scores_tx(tx: &rusqlite::Transaction<'_>) -> DbResult<usize>
             title_map.entry(key).or_default().push(chart_id.clone());
         }
     }
-    // Build a direct (external_id, type, difficulty) map separately to avoid mixing key shapes.
-    let mut direct_map = std::collections::HashMap::<(String, String, i64), String>::new();
+
+    // LXNS 外部 ID 直查表附带曲名规范化 key，供水鱼来源行做标题交叉校验（避免跨命名空间数值碰撞误配）。
+    let mut direct_map = std::collections::HashMap::<(String, String, i64), (String, String)>::new();
+    // 水鱼 DX song_id = LXNS 基础 ID + 10000 的对齐映射表（键为水鱼 DX song_id 字符串）。
+    let mut df_dx_offset_map = std::collections::HashMap::<(String, String, i64), (String, String)>::new();
     {
         let mut stmt = tx.prepare(
-            "SELECT x.external_id,c.chart_type,c.difficulty_index,c.id
-             FROM song_external_ids x JOIN charts c ON c.song_id=x.song_id
+            "SELECT x.external_id,c.chart_type,c.difficulty_index,c.id,s.title
+             FROM song_external_ids x JOIN charts c ON c.song_id=x.song_id JOIN songs s ON s.id=x.song_id
              WHERE x.provider='lxns' AND c.chart_type <> 'UTAGE'",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -1468,11 +1510,21 @@ fn rebind_unmatched_scores_tx(tx: &rusqlite::Transaction<'_>) -> DbResult<usize>
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         })?;
         for row in rows {
-            let (ext, kind, diff, id) = row?;
-            direct_map.entry((ext, kind, diff)).or_insert(id);
+            let (ext, kind, diff, id, title) = row?;
+            let tkey = title_key(&title);
+            if kind == "DX" {
+                if let Ok(n) = ext.trim().parse::<u64>() {
+                    if n < 90000 {
+                        let df_ext = (n + 10000).to_string();
+                        df_dx_offset_map.entry((df_ext, kind.clone(), diff)).or_insert_with(|| (id.clone(), tkey.clone()));
+                    }
+                }
+            }
+            direct_map.entry((ext, kind, diff)).or_insert((id, tkey));
         }
     }
 
@@ -1483,27 +1535,49 @@ fn rebind_unmatched_scores_tx(tx: &rusqlite::Transaction<'_>) -> DbResult<usize>
         }
     }
 
-    let candidates: Vec<(String, Option<String>, String, String, i64)> = {
+    let candidates: Vec<(String, Option<String>, String, String, i64, String)> = {
         let mut stmt = tx.prepare(
-            "SELECT o.id,o.external_song_id,o.song_title,o.chart_type,o.difficulty_index
+            "SELECT o.id,o.external_song_id,o.song_title,o.chart_type,o.difficulty_index,o.source_kind
              FROM score_observations o LEFT JOIN charts cur ON cur.id=o.chart_id
              WHERE (o.chart_id IS NULL OR (cur.origin_version IS NULL AND cur.id NOT LIKE 'demo_%'))
                AND o.chart_type <> 'UTAGE'",
         )?;
         let rows = stmt.query_map([], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
+            ))
         })?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
     let mut changed = 0usize;
-    for (score_id, ext_id, title, chart_type, diff) in candidates {
-        let found = ext_id
-            .as_ref()
-            .and_then(|e| direct_map.get(&(e.clone(), chart_type.clone(), diff)))
-            .or_else(|| target_map.get(&(chart_type.clone(), title_key(&title), diff)));
+    for (score_id, ext_id, title, chart_type, diff, source_kind) in candidates {
+        let key_title = if is_placeholder_song_title(&title) { String::new() } else { title_key(&title) };
+        let found: Option<String> = if source_kind == "divingfish" {
+            let compatible = |cand_title: &str| key_title.is_empty() || cand_title.is_empty() || &key_title == cand_title;
+            ext_id.as_deref()
+                .and_then(|e| df_dx_offset_map.get(&(e.to_string(), chart_type.clone(), diff)))
+                .filter(|(_, tk)| compatible(tk))
+                .map(|(id, _)| id.clone())
+                .or_else(|| {
+                    ext_id.as_deref()
+                        .and_then(|e| direct_map.get(&(e.to_string(), chart_type.clone(), diff)))
+                        .filter(|(_, tk)| compatible(tk))
+                        .map(|(id, _)| id.clone())
+                })
+                .or_else(|| target_map.get(&(chart_type.clone(), key_title.clone(), diff)).cloned())
+        } else {
+            ext_id.as_deref()
+                .and_then(|e| direct_map.get(&(e.to_string(), chart_type.clone(), diff)))
+                .map(|(id, _)| id.clone())
+                .or_else(|| target_map.get(&(chart_type.clone(), key_title, diff)).cloned())
+        };
         if let Some(chart_id) = found {
             changed += tx.execute(
-                "UPDATE score_observations SET chart_id=?1 WHERE id=?2",
+                "UPDATE score_observations SET chart_id=?1,
+                    song_title=CASE WHEN song_title LIKE '水鱼曲目 ID %' OR song_title LIKE '水鱼 #%' OR song_title LIKE 'LXNS #%'
+                                    THEN (SELECT s.title FROM charts c JOIN songs s ON s.id=c.song_id WHERE c.id=?1)
+                                    ELSE song_title END
+                 WHERE id=?2",
                 params![chart_id, score_id],
             )?;
         }
@@ -1899,11 +1973,73 @@ fn find_lxns_title(conn: &Connection, ext: &str) -> DbResult<Option<String>> {
     ).optional()?)
 }
 
+fn find_lxns_chart_and_title(
+    conn: &Connection,
+    ext: &str,
+    chart_type: &str,
+    difficulty: i64,
+) -> DbResult<Option<(String, String)>> {
+    Ok(conn.query_row(
+        "SELECT c.id, s.title FROM charts c
+         JOIN song_external_ids x ON x.song_id=c.song_id
+         JOIN songs s ON s.id=c.song_id
+         WHERE x.provider='lxns' AND x.external_id=?1 AND c.chart_type=?2 AND c.difficulty_index=?3 LIMIT 1",
+        params![ext, chart_type, difficulty],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).optional()?)
+}
+
+fn title_compatible(a: &str, b: &str) -> bool {
+    let ka = title_key(a);
+    let kb = title_key(b);
+    ka.is_empty() || kb.is_empty() || ka == kb
+}
+
+/// 水鱼 /player/records 的 DX 谱面 song_id 常为 LXNS 基础曲目 ID + 10000（如 LXNS id=30 的 DX 谱面对应水鱼 10030），
+/// 而 SD 谱面 song_id 常为 LXNS 基础 ID（如 30）。先按原值查，再在 DX 命名区间（10001..100000）尝试减 10000，
+/// 并做曲名一致性交叉校验（任一侧曲名为空白/全角空格时不强制卡标题），最后回退到“唯一同名曲”匹配。
+fn find_divingfish_chart(
+    conn: &Connection,
+    ext: Option<&str>,
+    record_title: &str,
+    chart_type: &str,
+    difficulty: i64,
+) -> DbResult<Option<String>> {
+    if chart_type == "UTAGE" {
+        return Ok(None);
+    }
+    if let Some(ext) = ext.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((id, lx_title)) = find_lxns_chart_and_title(conn, ext, chart_type, difficulty)? {
+            if title_compatible(&lx_title, record_title) {
+                return Ok(Some(id));
+            }
+        }
+        if chart_type == "DX" {
+            if let Ok(n) = ext.parse::<u64>() {
+                if (10001..100000).contains(&n) {
+                    let base_ext = (n - 10000).to_string();
+                    if let Some((id, lx_title)) = find_lxns_chart_and_title(conn, &base_ext, "DX", difficulty)? {
+                        if title_compatible(&lx_title, record_title) {
+                            return Ok(Some(id));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    find_lxns_chart_by_title(conn, record_title, chart_type, difficulty)
+}
+
 fn is_divingfish_utage(conn: &Connection, ext: Option<&str>, level_str: Option<&str>) -> DbResult<bool> {
     if level_str.map(str::trim).unwrap_or("").ends_with('?') {
         return Ok(true);
     }
     if let Some(ext) = ext {
+        // 水鱼宴会曲 song_id 位于 >=100000 命名区段（当前 LXNS 67 首 >=100000 曲目全部为宴会条目，普通曲最大 ID 为 2025）。
+        // 部分宴会场水鱼 type 报为 "DX" 且 level 不带 "?"，双人合作达成率可达 200%，必须按宴会排除而非报错或入库。
+        if ext.trim().parse::<u64>().is_ok_and(|n| n >= 100000) {
+            return Ok(true);
+        }
         let has_utage_only_entry: bool = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM song_external_ids x JOIN songs s ON s.id=x.song_id
               WHERE x.provider='lxns' AND x.external_id=?1
@@ -1948,7 +2084,6 @@ fn sync_divingfish_scores_inner(
     let tx = conn.unchecked_transaction()?;
     let mut new_count = 0usize;
     let mut duplicate_count = 0usize;
-    let mut unresolved = 0usize;
     let mut utage_count = 0usize;
     let mut row_errors = Vec::new();
 
@@ -1961,10 +2096,13 @@ fn sync_divingfish_scores_inner(
                 "utage" | "buddy" => "UTAGE",
                 other => return Err(format!("未知谱面类型 {other}").into()),
             };
-            let external_song_id = record.get("song_id").or_else(|| record.get("id")).map(|v| match v {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            });
+            let external_song_id = record.get("song_id").filter(|v| !v.is_null())
+                .or_else(|| record.get("id").filter(|v| !v.is_null()))
+                .and_then(|v| match v {
+                    Value::String(s) => { let t = s.trim(); if t.is_empty() { None } else { Some(t.to_string()) } }
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                });
             let ext_trimmed: Option<&str> = external_song_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let level_str = record.get("level").and_then(Value::as_str);
             // 水鱼 /player/records 对部分宴会场返回 type="DX"，但 level 带 "?" 或指向 LXNS 纯宴会曲 ID；
@@ -1983,13 +2121,23 @@ fn sync_divingfish_scores_inner(
             if !(0..=4).contains(&difficulty) {
                 return Err(format!("非法难度索引 {difficulty}").into());
             }
-            let title = ext_trimmed
-                .and_then(|ext| find_lxns_title(&tx, ext).ok().flatten())
-                .or_else(|| {
-                    record.get("title").or_else(|| record.get("song_name")).and_then(Value::as_str)
-                        .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+            let record_title = record.get("title").or_else(|| record.get("song_name")).and_then(Value::as_str)
+                .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let catalog_title = ext_trimmed.and_then(|ext| {
+                find_lxns_title(&tx, ext).ok().flatten().filter(|t| !title_key(t).is_empty()).or_else(|| {
+                    let n: u64 = ext.parse().ok()?;
+                    if (10001..100000).contains(&n) {
+                        find_lxns_title(&tx, &(n - 10000).to_string()).ok().flatten()
+                            .filter(|t| !title_key(t).is_empty())
+                    } else {
+                        None
+                    }
                 })
-                .unwrap_or_else(|| format!("水鱼 #{}", ext_trimmed.unwrap_or("0")));
+            });
+            if ext_trimmed.is_none() && record_title.is_none() {
+                return Err("缺少有效 song_id 与曲名 title".into());
+            }
+            let title = record_title.or(catalog_title).unwrap_or_else(|| format!("水鱼曲目 ID {}", ext_trimmed.unwrap_or("未知")));
             let achievement_text = record
                 .get("achievements")
                 .and_then(Value::as_f64)
@@ -1997,16 +2145,7 @@ fn sync_divingfish_scores_inner(
                 .or_else(|| record.get("achievements").and_then(Value::as_str).map(str::to_string))
                 .ok_or("缺少 achievements")?;
             let achievement_1e4 = crate::domain::rating::parse_achievement(&achievement_text)?;
-            let chart_id = ext_trimmed
-                .and_then(|ext| find_lxns_chart(&tx, ext, chart_type, difficulty).ok().flatten())
-                .or_else(|| find_lxns_chart_by_title(&tx, &title, chart_type, difficulty).ok().flatten());
-            if chart_id.is_none() {
-                if chart_type == "UTAGE" {
-                    utage_count += 1;
-                } else {
-                    unresolved += 1;
-                }
-            }
+            let chart_id = find_divingfish_chart(&tx, ext_trimmed, &title, chart_type, difficulty)?;
             let played_at_raw = record.get("play_time").or_else(|| record.get("upload_time")).and_then(Value::as_str);
             let played_at_norm: Option<String> = played_at_raw.and_then(|s| {
                 chrono::DateTime::parse_from_rfc3339(s)
@@ -2024,6 +2163,9 @@ fn sync_divingfish_scores_inner(
             let fc = normalize_fc(record.get("fc").and_then(Value::as_str));
             let fs = normalize_fs(record.get("fs").and_then(Value::as_str));
             let dx_score = record.get("dxScore").or_else(|| record.get("dx_score")).and_then(Value::as_i64);
+            if dx_score.is_some_and(|v| v < 0) {
+                return Err("dxScore 不能为负数".into());
+            }
             let rating_reported = record
                 .get("ra")
                 .and_then(Value::as_f64)
@@ -2068,20 +2210,25 @@ fn sync_divingfish_scores_inner(
         }
     }
     let rebound = rebind_unmatched_scores_tx(&tx)?;
+    // unresolved 报告与 sync_runs 统一记录回填后的真实剩余未绑定条数（而非回填前计数）。
+    let unresolved_remaining: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM score_observations WHERE profile_id=?1 AND source_kind='divingfish' AND chart_id IS NULL",
+        params![profile_id], |r| r.get(0),
+    )?;
     let status = if row_errors.is_empty() { "success" } else { "partial" };
     let message = format!(
-        "水鱼同步完成：新增 {new_count}，重复跳过 {duplicate_count}，未匹配 {unresolved}，宴会场排除 {utage_count}，字段错误 {}，回填 {rebound}",
+        "水鱼同步完成：新增 {new_count}，重复跳过 {duplicate_count}，仍未匹配 {unresolved_remaining}，宴会场排除 {utage_count}，字段错误 {}，回填 {rebound}",
         row_errors.len()
     );
     tx.execute(
         "UPDATE sync_runs SET ended_at=?1,status=?2,new_count=?3,changed_count=?4,unchanged_count=?5,unresolved_count=?6,message=?7 WHERE id=?8",
-        params![now(), status, new_count, 0_i64, duplicate_count, unresolved, message, run_id],
+        params![now(), status, new_count, 0_i64, duplicate_count, unresolved_remaining, message, run_id],
     )?;
     tx.commit()?;
     recompute_groups_for_profile(conn, profile_id)?;
     Ok(json!({
         "new": new_count, "changed": 0, "unchanged": duplicate_count, "duplicates": duplicate_count,
-        "unresolved": unresolved, "utageExcluded": utage_count, "rebound": rebound, "errors": row_errors, "runId": run_id,
+        "unresolved": unresolved_remaining, "utageExcluded": utage_count, "rebound": rebound, "errors": row_errors, "runId": run_id,
         "waterfish": {
             "nickname": body.get("nickname").and_then(Value::as_str),
             "reportedRating": body.get("rating").and_then(Value::as_i64),
@@ -2287,7 +2434,7 @@ mod divingfish_db_tests {
                 "records": [
                     { "song_id": 1001, "type": "DX", "level_index": 3, "level": "12+", "achievements": 100.5123, "fc": "ap", "fs": "fsdp", "dxScore": 2900, "ra": 345 },
                     { "song_id": 100018, "type": "DX", "level_index": 0, "level": "13?", "achievements": 201.6689, "fc": "fcp", "dxScore": 4497 },
-                    { "song_id": 999901, "type": "DX", "level_index": 3, "level": "12+", "achievements": 100.9, "fc": "ap" }
+                    { "song_id": 19999, "title": "Out Of Catalog", "type": "DX", "level_index": 3, "level": "12+", "achievements": 100.9, "fc": "ap" }
                 ]
             });
             let r1 = sync_divingfish_scores(&conn, &pid, &body)?;
@@ -2306,6 +2453,132 @@ mod divingfish_db_tests {
 
             let backup = export_backup(&conn)?;
             assert!(backup.get("divingfish").is_none());
+            Ok(())
+        })();
+        drop(conn);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+        result
+    }
+
+    #[test]
+    fn divingfish_dx_offset_utage_namespace_and_dirty_rows() -> DbResult<()> {
+        let tmp = std::env::temp_dir().join(format!("ml-df-off-{}.db", Uuid::new_v4()));
+        let conn = open_database(&tmp)?;
+        // 非演示档案下 providers 字典已预播种，外键可正常引用
+        let pcount: i64 = conn.query_row("SELECT COUNT(*) FROM providers WHERE id IN ('provider_lxns','provider_divingfish')", [], |r| r.get(0))?;
+        assert_eq!(pcount, 2, "providers 字典表必须在非 demo 打开数据库时预播种");
+        let result = (|| -> DbResult<()> {
+            let pid = ensure_default_profile(&conn, "local", "偏移测试")?;
+            upsert_lxns_catalog(&conn, &json!({
+                "data": { "songs": [
+                    { "id": 30, "title": "ネコ日和。", "artist": "Kai/能登有沙", "version": 10000, "release_date": "2019-12-05",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 3, "level": "12+", "level_value": 12.7, "version": 10000, "release_date": "2019-12-05" }
+                      ], "utage": [] } },
+                    { "id": 1422, "title": "　", "artist": "x0o0x_", "version": 24500, "release_date": "2024-06-06",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 3, "level": "13", "level_value": 13.0, "version": 24500, "release_date": "2024-06-06" }
+                      ], "utage": [] } }
+                ] }
+            }))?;
+            let body = json!({
+                "nickname": "tester", "rating": 16000,
+                "records": [
+                    { "song_id": 10030, "type": "DX", "level_index": 3, "level": "12+", "title": "ネコ日和。", "achievements": 100.5, "dxScore": 2800 },
+                    { "song_id": 11422, "type": "DX", "level_index": 3, "level": "13", "title": "　", "achievements": 99.2, "dxScore": 2600 },
+                    { "song_id": 100220, "type": "DX", "level_index": 0, "level": "13", "title": "[宴]测试", "achievements": 198.5, "dxScore": 4000 },
+                    { "song_id": 11639, "type": "DX", "level_index": 3, "level": "13", "title": "New Song 1639", "achievements": 100.9, "dxScore": 2900 },
+                    { "song_id": null, "title": "   ", "type": "SD", "level_index": 2, "level": "10", "achievements": 99.0 },
+                    { "song_id": 10030, "type": "DX", "level_index": 3, "level": "12+", "title": "ネコ日和。", "achievements": 100.0, "dxScore": -5 }
+                ]
+            });
+            let r1 = sync_divingfish_scores(&conn, &pid, &body)?;
+            assert_eq!(r1["new"].as_i64().unwrap(), 3, "两条偏移 DX 与一条未收录普通 DX 入库: {r1}");
+            assert_eq!(r1["utageExcluded"].as_i64().unwrap(), 1, "无问号但 song_id>=100000 且达成率198.5%的宴会记录应排除: {r1}");
+            assert_eq!(r1["unresolved"].as_i64().unwrap(), 1, "回填后仍剩 1 条未匹配: {r1}");
+            assert_eq!(r1["errors"].as_array().unwrap().len(), 2, "缺ID缺标题与负dxScore各报1条字段错误: {r1}");
+            let null_bound: i64 = conn.query_row("SELECT COUNT(*) FROM score_observations WHERE source_kind='divingfish' AND chart_id IS NULL", [], |r| r.get(0))?;
+            assert_eq!(null_bound, 1);
+            let bound_30: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM score_observations o JOIN charts c ON c.id=o.chart_id
+                 WHERE o.source_kind='divingfish' AND o.external_song_id='10030' AND c.chart_type='DX'",
+                [], |r| r.get(0),
+            )?;
+            assert_eq!(bound_30, 1, "水鱼 10030 必须绑定到 LXNS 30 的 DX 谱面");
+
+            // 补齐 LXNS id=1639 曲库后触发 rebind，剩余未绑定数归零
+            upsert_lxns_catalog(&conn, &json!({
+                "data": { "songs": [
+                    { "id": 1639, "title": "New Song 1639", "version": 25000, "release_date": "2025-06-06",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 3, "level": "13", "level_value": 13.0, "version": 25000, "release_date": "2025-06-06" }
+                      ], "utage": [] } }
+                ] }
+            }))?;
+            let left_null: i64 = conn.query_row("SELECT COUNT(*) FROM score_observations WHERE source_kind='divingfish' AND chart_id IS NULL", [], |r| r.get(0))?;
+            assert_eq!(left_null, 0, "补齐基础 ID 1639 曲库后，水鱼 11639 观察行应通过偏移映射自动回填");
+            let r2 = sync_divingfish_scores(&conn, &pid, &body)?;
+            assert_eq!(r2["new"].as_i64().unwrap(), 0, "重复同步不重复入库: {r2}");
+            assert_eq!(r2["unresolved"].as_i64().unwrap(), 0, "回填完成后二次同步未匹配数为 0: {r2}");
+            Ok(())
+        })();
+        drop(conn);
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(tmp.with_extension("db-wal"));
+        let _ = std::fs::remove_file(tmp.with_extension("db-shm"));
+        result
+    }
+
+    #[test]
+    fn manual_import_same_title_multiple_songs_is_not_misbound() -> DbResult<()> {
+        let tmp = std::env::temp_dir().join(format!("ml-dup-title-{}.db", Uuid::new_v4()));
+        let conn = open_database(&tmp)?;
+        let result = (|| -> DbResult<()> {
+            let pid = ensure_default_profile(&conn, "local", "同名曲测试")?;
+            upsert_lxns_catalog(&conn, &json!({
+                "data": { "songs": [
+                    { "id": 131, "title": "Link", "artist": "ArtistA", "version": 20000, "release_date": "2022-01-01",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 4, "level": "14", "level_value": 14.0, "version": 20000, "release_date": "2022-01-01" }
+                      ], "utage": [] } },
+                    { "id": 383, "title": "Link", "artist": "ArtistB", "version": 21000, "release_date": "2023-01-01",
+                      "difficulties": { "standard": [], "dx": [
+                        { "type": "dx", "difficulty": 4, "level": "14+", "level_value": 14.5, "version": 21000, "release_date": "2023-01-01" }
+                      ], "utage": [] } }
+                ] }
+            }))?;
+            // 无 artist 的同名导入不得 LIMIT 1 绑定到任意一首 LXNS 曲，应隔离为本地待定谱面
+            let rec_no_artist = crate::import_export::parse::ScoreInput {
+                song_title: "Link".into(), artist: None, chart_type: Some("DX".into()),
+                difficulty_index: Some(4), difficulty: None, achievement: Some("100.0".into()),
+                achievement_1e4: None, played_at: None, dx_score: None, fc: None, fs: None,
+                source_kind: None, external_event_id: Some("row-a".into()), rating_reported: None,
+            };
+            import_records(&conn, &pid, vec![rec_no_artist], "csv")?;
+            let ambiguous_is_local: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM score_observations o JOIN charts c ON c.id=o.chart_id
+                 WHERE o.song_title='Link' AND c.origin_version IS NULL)",
+                [], |r| r.get(0),
+            )?;
+            assert!(ambiguous_is_local, "同名两首且无 artist 时不允许强行绑定到其中一首 LXNS 曲");
+
+            // 提供唯一匹配的 artist 时应精确绑到 ArtistB 的谱面
+            let rec_b = crate::import_export::parse::ScoreInput {
+                song_title: "Link".into(), artist: Some("ArtistB".into()), chart_type: Some("DX".into()),
+                difficulty_index: Some(4), difficulty: None, achievement: Some("100.2".into()),
+                achievement_1e4: None, played_at: None, dx_score: None, fc: None, fs: None,
+                source_kind: None, external_event_id: Some("row-b".into()), rating_reported: None,
+            };
+            import_records(&conn, &pid, vec![rec_b], "csv")?;
+            let bound_to_b: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM score_observations o JOIN charts c ON c.id=o.chart_id
+                 JOIN songs s ON s.id=c.song_id
+                 WHERE o.external_event_id='row-b' AND s.artist='ArtistB' AND c.origin_version IS NOT NULL)",
+                [], |r| r.get(0),
+            )?;
+            assert!(bound_to_b, "同名但提供唯一 artist 时应绑定到对应歌手的谱面");
             Ok(())
         })();
         drop(conn);

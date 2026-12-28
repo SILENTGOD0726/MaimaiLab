@@ -1,6 +1,6 @@
 [package]
 name = "maimai-lab"
-version = "0.1.2-preview"
+version = "0.1.3-preview"
 description = "Offline-first maimai DX personal score laboratory"
 authors = ["MaimaiLab"]
 edition = "2021"

@@ -1,6 +1,6 @@
 {
   "name": "maimai-lab",
-  "version": "0.1.2-preview",
+  "version": "0.1.3-preview",
   "private": true,
   "type": "module",
   "description": "MaimaiLab - 离线优先的舞萌 DX 个人成绩实验室",

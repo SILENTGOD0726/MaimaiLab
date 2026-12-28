@@ -48,7 +48,7 @@ function Onboarding({ onStarted }: { onStarted: (bundle: Bundle, target: Route) 
           <h1>MaimaiLab</h1>
           <p style={{ fontSize: 18, color: 'var(--text)', fontWeight: 700 }}>舞萌 DX 个人成绩实验室</p>
           <p>离线优先、本地数据库、可解释的 B50 与推分模拟。不抓取机台、不拦截凭据、不宣称官方合作。</p>
-          <p>v0.1.2-preview：按当前档案与游戏版本计算 B35/B15，支持 CSV/JSON、水鱼 OAuth 与 LXNS 只读同步、备份还原与本地成绩卡。</p>
+          <p>v0.1.3-preview：按当前档案与游戏版本计算 B35/B15，支持 CSV/JSON、水鱼 OAuth 与 LXNS 只读同步、备份还原与本地成绩卡。</p>
           {error && <div className="error-list" role="alert">{error}</div>}
         </div>
         <div className="onboard-panel">
@@ -125,7 +125,7 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-foot">
-          v0.1.2-preview<br />
+          v0.1.3-preview<br />
           {isTauri ? 'Tauri · SQLite' : '浏览器预览 · localStorage'}
         </div>
       </aside>

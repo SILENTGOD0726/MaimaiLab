@@ -26,3 +26,5 @@ fixtures are explicitly identified for format testing.
 Third-party open-source dependencies retain their own licenses. Refer to
 package metadata and generated lockfiles for dependency version and license
 information.
+
+完整第三方组件与开源许可证文本见随安装包/便携包附带的 THIRD_PARTY_NOTICES.txt。

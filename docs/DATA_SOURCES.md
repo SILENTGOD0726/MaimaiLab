@@ -23,7 +23,7 @@
 - Token 只在单次请求函数内存中存在，不写 SQLite/settings/导出/日志。
 - **实测边界**：未获用户授权的真实 LXNS 个人 Token，个人同步仅以官方 schema fixture 与 SQL 故障注入测试覆盖，未做真实在线联调。
 
-## 2. Diving-Fish 水鱼（v0.1.2 已正式接入 OAuth 只读同步并实测）
+## 2. Diving-Fish 水鱼（OAuth 只读同步；v0.1.2 接入、v0.1.3 对齐加固并经正式二进制复测）
 
 官方文档：
 
@@ -44,14 +44,17 @@
 
 - `access_token` 有效期 **900 秒（15 分钟）**，代码提前 60 秒判定过期；`refresh_token` 有效期 **30 天**。
 - **refresh_token 强制轮换（官方 4.2 规则）**：每次刷新都签发新 refresh_token 并使旧的立即作废；若复用旧 refresh_token 会被视为泄露并吊销整条令牌链。因此本程序在互斥锁内重读磁盘令牌，刷新成功后**先用 `.json.tmp` 原子 rename 把新令牌对写盘，再拿新 access_token 去请求业务接口**；业务请求遇 401 时重读文件，若已被并发流程刷新则直接用新令牌重试一次。
-- 断开连接：向 `revoke` 端点发 `token`、`token_type_hint`（优先撤 refresh_token）、`client_id`，随后删除本地 `divingfish-oauth.json`；远端返回结果如实反馈。官方说明 Access Token 不查库，撤销后已签发的 access token 最长在剩余 15 分钟窗口内自然失效。
+- 断开连接（v0.1.3 起）：获取 `busy` 互斥并持有 `token_lock`、置取消标志，先在内存读出待撤销 token 后**删除本地 `divingfish-oauth.json`（及残留 `.tmp`）**，再尽力向 `revoke` 端点发 `token`、`token_type_hint`、`client_id` 请求远端撤销；即使离线或远端超时本机令牌也已清除，结束后复位取消标志。远端撤销结果如实反馈。官方说明 Access Token 不查库，撤销后已签发的 access token 最长在剩余 15 分钟窗口内自然失效。
 
 ### 拉分接口、字段映射与宴会场处理
 
 - 拉取全量成绩：`GET https://www.diving-fish.com/api/maimaidxprober/player/records`，请求头 `Authorization: Bearer <access_token>`，**不带 `qq` 或 `username` 参数**（默认取授权用户本人全量记录）。单次全量读取只调用 1 次该接口，避免按曲循环请求打爆配额。
 - 响应顶层包含 `nickname`、`plate`、`rating`（水鱼报告总分）、`additional_rating`、`records` 数组。单条 `record` 实测字段：`achievements`（float）、`ds`（定数）、`dxScore`（**camelCase** DX 分）、`fc`（`fc/fcp/ap/app/""`）、`fs`（`sync/fs/fsp/fsd/fsdp/""`）、`level`（标级字符串）、`level_index`（0..4）、`level_label`、`ra`（水鱼报告该单曲 rating）、`rate`、`song_id`（int）、`type`（`"DX"`/`"SD"`，部分宴会记录也返回 `"DX"`）。
-- **记录中没有曲名 `title` 和游玩时间 `play_time`**：曲名通过 `song_id` 查本地 `song_external_ids`（provider `'lxns'`）对应 `songs.title` 反查，查不到时暂以 `水鱼 #<song_id>` 占位并在补曲库后回填更新；`played_at` 允许 NULL。谱面按 `song_id` 外部 ID + `type` + `level_index` 匹配本地 `charts`；匹配不到但非宴会的记录保留为 `chart_id=NULL` 观察行，后续导入/刷新 LXNS 曲库时自动回填。
-- **宴会场排除规则（v0.1.2 实机修复）**：水鱼 `type` 对部分宴会场标为 `"DX"`，但 `level` 带 `?` 或 `song_id` 在本地 LXNS 关联的歌曲没有任何 DX/SD 普通谱面（纯宴会条目，标题如 `[協]…`、`[奏]…`、`[玉]…`），且双人合作达成率可达 200%+。`is_divingfish_utage` 据此归入 `utageExcluded` 直接跳过，不入库、不计字段错误（`chart_type='UTAGE'` 时同样跳过）。普通非宴会达成率仍严格限定 `0..101.0000%`。
+- **曲名与游玩时间字段实况**：实测部分记录含 `title`（其中 `11422` 记录的 `title` 为全角空格 `U+3000`），部分记录不含或留空，且不含可靠游玩时间 `play_time`（`played_at` 允许为 NULL）。v0.1.3 起曲名优先取 `trim` 后非空白的 `record.title`，为空则回退 LXNS 曲库标题（同样过滤纯空白标题），最后兜底 `水鱼曲目 ID <song_id>`；若之后 rebind 回填成功，占位标题会自动替换为曲库正式曲名。
+- **水鱼 DX `song_id` +10000 命名空间偏移（v0.1.3 关键修复）**：水鱼 DX 记录的 `song_id` 常为 `LXNS 基础 ID + 10000`（例如 LXNS `30` `ネコ日和。` 水鱼报 `10030`，LXNS `1422` 水鱼报 `11422`）。v0.1.2 主要靠标题唯一匹配兜底，遇到同名多曲（如 LXNS `Link` 有 `id=131` 与 `id=383`）或空白曲名就会漏配。v0.1.3 `find_divingfish_chart` 优先按 `song_id - 10000` 映射到 LXNS DX 外部 ID 并校验曲名兼容（对空白/占位标题豁免曲名比较），再尝试直接 ID 与唯一标题匹配；rebind 补曲库回填同样遵循该顺序。
+- **宴会场排除规则**：水鱼对宴会场（UTAGE）记录会返回 `type="DX"`，且可能 `level` 带 `?`、或 `song_id >= 100000`（水鱼宴会 ID 区段；当前 LXNS 普通曲最大 ID 仅 2025，LXNS `id >= 100000` 的 67 个条目亦全部为带 `[宴]`/`[協]` 等前缀的宴会条目），双人合作达成率可达 195%–202%。`is_divingfish_utage` 在达成率范围校验与入库前识别 `level` 以 `?` 结尾、`song_id >= 100000`、或 LXNS 纯宴会关联条目，计入 `utageExcluded` 跳过，不写入成绩表、不报字段错误；显式 `UTAGE` 也提前跳过。普通非宴会达成率严格限定 `0..101.0000%`。
+- **未匹配与回填**：非宴会场匹配不到本地 `charts` 的记录写入 `chart_id=NULL` 的观察行；同步返回值与 `sync_runs.unresolved_count` 记录的是**本次写入与回填后数据库中实际剩余的未匹配行数**（SQL 实查 `chart_id IS NULL`），前端文案显示“仍未匹配”。
+- **更正 0.1.2 文档中的未匹配解释**：0.1.2 复测时有 3 条未匹配（`song_id=11422` 两条、`11639` 一条），当时表述为“均为 LXNS 未收录曲目”。经 0.1.3 对照真实 LXNS 数据核实：`11422 - 10000 = 1422` 在 LXNS 中**存在 DX 谱面**，只是因为该曲标题为全角空格 `U+3000` 导致标题兜底失败；只有 `11639`（基础 ID `1639`，曲名 `Burn My Soul`）确实不在该 LXNS 快照中。0.1.3 正式二进制真号复测确认：新增 1,908、宴会场排除 38、字段错误 0、**仍未匹配 1**（即 `11639`），`11422` 已自动绑定到 LXNS `1422` 的 DX 谱面。
 - **本地重算 B50**：程序不使用水鱼 B50 hint 接口，而是把同步记录并入本地同一 `select_b50` 管线按每档案分组规则重算。真实账号实测：水鱼 `rating` 报告 **16171**，本地重算 **16171**（B35 11402 + B15 4769）一致。
 
 ### 配额与官方策略限制（使用者须知）
