@@ -118,6 +118,10 @@ export async function exportBundle(): Promise<BackupDocument> {
   return web.exportBackup(webBundle())
 }
 
+export async function exportWorkspaceBackup(): Promise<unknown> {
+  return invoke('export_bundle', { workspace: true })
+}
+
 export async function restoreJson(backup: unknown): Promise<MutationResult> {
   if (isTauri) return invoke<MutationResult>('restore_json', { backup })
   const result = web.restoreBundle(webBundle(), backup)

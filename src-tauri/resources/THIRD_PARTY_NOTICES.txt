@@ -1,5 +1,5 @@
 MaimaiLab THIRD-PARTY SOFTWARE NOTICES AND LICENSES
-版本：0.2.0-preview
+版本：1.0.0
 
 说明：本文件依据 Cargo metadata 声明的 SPDX license 字段与 npm package.json 的 license 字段自动生成，
 并按许可证类型去重附上许可证正文，避免重复拷贝数百份相同 MIT/Apache-2.0 文本。

@@ -789,14 +789,15 @@ fn import_in_tx(
                     "SELECT id FROM score_observations WHERE profile_id=?1 AND (
                         source_hash=?2 OR (
                             LOWER(TRIM(song_title))=LOWER(TRIM(?3)) AND chart_type=?4 AND difficulty_index=?5
-                            AND achievement_1e4=?6 AND COALESCE(played_at,'')=COALESCE(?7,'')
+                            AND achievement_1e4=?6
+                            AND (COALESCE(played_at,'')=COALESCE(?7,'') OR played_at=?12)
                             AND COALESCE(dx_score,-1)=COALESCE(?8,-1) AND COALESCE(fc,'')=COALESCE(?9,'')
                             AND COALESCE(fs,'')=COALESCE(?10,'')
                             AND (COALESCE(external_event_id,'')='' OR COALESCE(?11,'')=''
                                  OR COALESCE(external_event_id,'')=COALESCE(?11,''))
                         )
                     ) LIMIT 1",
-                    params![profile_id, hash, title, chart_type, difficulty, achievement, played_at, input.dx_score, fc, fs, event_id],
+                    params![profile_id, hash, title, chart_type, difficulty, achievement, played_at, input.dx_score, fc, fs, event_id, input.played_at.as_deref().map(str::trim)],
                     |r| r.get(0),
                 )
                 .optional()
@@ -1309,6 +1310,14 @@ pub fn recompute_all_groups(conn: &Connection) -> DbResult<()> {
 }
 
 pub fn recompute_groups_for_profile(conn: &Connection, profile_id: &str) -> DbResult<()> {
+    let tx = conn.unchecked_transaction()?;
+    recompute_groups_in_tx(&tx, profile_id)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn recompute_groups_in_tx(tx: &rusqlite::Transaction<'_>, profile_id: &str) -> DbResult<()> {
+    let conn: &Connection = tx;
     ensure_profile_groups(conn, profile_id)?;
     let (game_version_id, ruleset_name) = conn
         .query_row(
@@ -1374,7 +1383,6 @@ pub fn recompute_groups_for_profile(conn: &Connection, profile_id: &str) -> DbRe
             .map_err(|e| e.to_string())?
     };
 
-    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
     let ts = now();
     for (chart_id, origin, song_v, diff, chart_type, availability, disabled) in charts {
         let group = resolve_chart_group(
@@ -1395,7 +1403,6 @@ pub fn recompute_groups_for_profile(conn: &Connection, profile_id: &str) -> DbRe
             params![profile_id, chart_id, group, ts],
         )?;
     }
-    tx.commit().map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -2400,16 +2407,29 @@ pub fn export_backup(conn: &Connection) -> DbResult<Value> {
 }
 
 pub fn restore_scores(conn: &Connection, profile_id: &str, backup: Value) -> DbResult<Value> {
-    if !backup.is_object() {
-        return Err("备份文件必须是 JSON 对象".into());
+    let version = backup["schemaVersion"].as_u64();
+    match backup.get("format") {
+        Some(format) if format == "maimai-lab-backup" && version == Some(2) => {}
+        Some(format) if format == "maimailab-backup-v1" && version == Some(1) => {}
+        // v0.1.0 browser previews exported the original bundle directly.
+        None if version == Some(1)
+            && backup["profile"].is_object()
+            && backup["b50"].is_object()
+            && backup["charts"].is_array() => {}
+        _ => return Err("无法识别档案备份格式或版本".into()),
     }
-    let raw_scores = backup
-        .get("scores")
-        .and_then(Value::as_array)
+    if backup.get("goals").is_some_and(|goals| !goals.is_array())
+        || ["settings", "profile"].iter().any(|key| {
+            backup.get(*key).is_some_and(|value| !value.is_null() && !value.is_object())
+        })
+    {
+        return Err("档案备份的目标、设置或档案字段无效".into());
+    }
+    let parsed: Vec<Result<ScoreInput, String>> = backup["scores"]
+        .as_array()
+        .ok_or("档案备份缺少成绩数组")?
+        .iter()
         .cloned()
-        .unwrap_or_default();
-    let parsed: Vec<Result<ScoreInput, String>> = raw_scores
-        .into_iter()
         .map(|v| serde_json::from_value::<ScoreInput>(v).map_err(|e| format!("字段结构无效: {e}")))
         .collect();
 
@@ -2440,14 +2460,20 @@ pub fn restore_scores(conn: &Connection, profile_id: &str, backup: Value) -> DbR
     let mut restored_goals = 0usize;
     if let Some(goals) = backup.get("goals").and_then(Value::as_array) {
         let ts = now();
-        for g in goals {
+        for (index, g) in goals.iter().enumerate() {
             let title = g.get("title").and_then(Value::as_str).unwrap_or("").trim();
             if title.is_empty() {
-                continue;
+                return Err(format!("备份第 {} 个练习目标缺少名称，已整体回滚", index + 1).into());
             }
+            let target_kind = g.get("target_kind").or_else(|| g.get("targetKind"))
+                .and_then(Value::as_str).unwrap_or("custom");
+            let target_achievement = g.get("target_achievement_1e4")
+                .or_else(|| g.get("targetAchievement1e4")).and_then(Value::as_i64);
+            let target_rating = g.get("target_rating")
+                .or_else(|| g.get("targetRating")).and_then(Value::as_i64);
             let exists: Option<String> = tx.query_row(
                 "SELECT id FROM practice_goals WHERE profile_id=?1 AND song_title=?2 AND target_kind=?3 AND COALESCE(notes,'')=COALESCE(?4,'') LIMIT 1",
-                params![profile_id, title, g.get("target_kind").and_then(Value::as_str).unwrap_or("custom"), g.get("notes").and_then(Value::as_str)],
+                params![profile_id, title, target_kind, g.get("notes").and_then(Value::as_str)],
                 |r| r.get(0),
             ).optional()?;
             if exists.is_some() {
@@ -2455,6 +2481,7 @@ pub fn restore_scores(conn: &Connection, profile_id: &str, backup: Value) -> DbR
             }
             let sort_order = g
                 .get("sort_order")
+                .or_else(|| g.get("sortOrder"))
                 .and_then(Value::as_i64)
                 .unwrap_or(restored_goals as i64 + 1);
             let status = match g.get("status").and_then(Value::as_str).unwrap_or("active") {
@@ -2467,8 +2494,7 @@ pub fn restore_scores(conn: &Connection, profile_id: &str, backup: Value) -> DbR
                 "INSERT INTO practice_goals(id,profile_id,chart_id,song_title,target_kind,target_achievement_1e4,target_rating,priority,sort_order,status,tags,notes,created_at,updated_at)
                  VALUES (?1,?2,NULL,?3,?4,?5,?6,?7,?7,?8,?9,?10,?11,?11)",
                 params![
-                    new_id("goal"), profile_id, title, g.get("target_kind").and_then(Value::as_str).unwrap_or("custom"),
-                    g.get("target_achievement_1e4").and_then(Value::as_i64), g.get("target_rating").and_then(Value::as_i64),
+                    new_id("goal"), profile_id, title, target_kind, target_achievement, target_rating,
                     sort_order, status, g.get("tags").and_then(Value::as_str), g.get("notes").and_then(Value::as_str), ts
                 ],
             )?;
@@ -2477,7 +2503,11 @@ pub fn restore_scores(conn: &Connection, profile_id: &str, backup: Value) -> DbR
     }
 
     if let Some(settings) = backup.get("settings").filter(|v| v.is_object()) {
-        apply_settings_patch_tx(&tx, profile_id, settings)?;
+        let mut settings = settings.clone();
+        if version == Some(1) && settings["ruleset"] == "community_classic_2026_12" {
+            settings["ruleset"] = json!("auto");
+        }
+        apply_settings_patch_tx(&tx, profile_id, &settings)?;
     }
     if let Some(server) = backup.pointer("/profile/server").and_then(Value::as_str) {
         if matches!(server, "CN" | "JP" | "INTL") {
@@ -2504,9 +2534,11 @@ pub fn restore_scores(conn: &Connection, profile_id: &str, backup: Value) -> DbR
             )?;
         }
     }
+    recompute_groups_in_tx(&tx, profile_id)?;
+    if report["inserted"].as_u64().unwrap_or(0) > 0 {
+        record_rating_snapshot_in_tx(&tx, profile_id, "backup_restore")?;
+    }
     tx.commit().map_err(|e| format!("提交恢复事务失败: {e}"))?;
-    recompute_groups_for_profile(conn, profile_id)?;
-    record_rating_snapshot(conn, profile_id, "backup_restore")?;
     let mut out = report;
     out["restoredGoals"] = json!(restored_goals);
     out["restoredSettings"] = json!(backup.get("settings").is_some());
@@ -2825,7 +2857,7 @@ mod divingfish_db_tests {
 
 // ---------------- v0.2.0 profile pointer, rating snapshots, aliases, attempts ----------------
 
-fn set_active_profile_id(conn: &Connection, profile_id: &str) -> DbResult<()> {
+pub(crate) fn set_active_profile_id(conn: &Connection, profile_id: &str) -> DbResult<()> {
     conn.execute(
         "INSERT INTO app_state(key,value,updated_at) VALUES (?1,?2,?3)
          ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
@@ -2929,6 +2961,18 @@ fn load_score_candidates(conn: &Connection, profile_id: &str) -> DbResult<Vec<Sc
 }
 
 pub fn record_rating_snapshot(conn: &Connection, profile_id: &str, notes: &str) -> DbResult<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let recorded = record_rating_snapshot_in_tx(&tx, profile_id, notes)?;
+    tx.commit()?;
+    Ok(recorded)
+}
+
+fn record_rating_snapshot_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    profile_id: &str,
+    notes: &str,
+) -> DbResult<bool> {
+    let conn: &Connection = tx;
     let ruleset = ruleset_for_profile(conn, profile_id)?;
     let candidates = load_score_candidates(conn, profile_id)?;
     let b50 = select_b50(candidates, &ruleset);
@@ -2950,7 +2994,6 @@ pub fn record_rating_snapshot(conn: &Connection, profile_id: &str, notes: &str) 
         }
     }
 
-    let tx = conn.unchecked_transaction()?;
     let snapshot_id = new_id("rsnap");
     tx.execute(
         "INSERT INTO rating_snapshots(id,profile_id,observed_at,ruleset,b35_total,b15_total,computed_total,coverage,notes,created_at)
@@ -2981,7 +3024,6 @@ pub fn record_rating_snapshot(conn: &Connection, profile_id: &str, notes: &str) 
             params![new_id("b50it"), snapshot_id, (idx + 1) as i64, item.chart_id, item.score_id, item.rating, item.achievement_1e4, ts],
         )?;
     }
-    tx.commit()?;
     Ok(true)
 }
 

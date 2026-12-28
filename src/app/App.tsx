@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { APP_VERSION } from '../version'
-import { bootstrap, createProfile, getBundle, isTauri, switchProfile } from '../services/api'
+import { bootstrap, createProfile, getBundle, isTauri, restoreJson, switchProfile } from '../services/api'
 import type { Bundle } from '../domain/types'
 import { Logo } from '../components/ui'
 import { B50Page, LibraryPage, OverviewPage, ScoresPage } from '../pages/CorePages'
@@ -31,12 +31,28 @@ function Onboarding({ onStarted }: { onStarted: (bundle: Bundle, target: Route) 
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
   const [name, setName] = useState('')
+  const backupFile = useRef<HTMLInputElement>(null)
   async function start(mode: 'demo' | 'empty', target: Route = 'overview') {
     if (busy) return
     setBusy(mode)
     setError('')
     try {
       onStarted(await bootstrap(mode, name || undefined), target)
+    } catch (e) {
+      setError(String(e))
+    } finally { setBusy('') }
+  }
+  async function openWorkspace(file: File) {
+    if (busy) return
+    setBusy('restore')
+    setError('')
+    try {
+      const backup = JSON.parse(await file.text())
+      if (backup?.format !== 'maimai-lab-workspace-backup') {
+        throw new Error('请选择工作区备份。档案备份可在建立档案后到导入管理还原。')
+      }
+      const result = await restoreJson(backup)
+      onStarted(result.bundle, 'overview')
     } catch (e) {
       setError(String(e))
     } finally { setBusy('') }
@@ -55,15 +71,26 @@ function Onboarding({ onStarted }: { onStarted: (bundle: Bundle, target: Route) 
         <div className="onboard-panel">
           <h2>选择开始方式</h2>
           <div className="field"><label>昵称（可匿名，之后可改）</label><input className="input" value={name} onChange={(e) => setName(e.target.value)} placeholder="本地玩家" /></div>
-          <button className="choice" disabled={busy === 'demo'} onClick={() => start('demo')}>
+          <button className="choice" disabled={!!busy} onClick={() => start('demo')}>
             <h3>使用合成演示数据</h3>
             <p>50 条明确标记为 Demo 的谱面与成绩，用于体验完整流程；不会与真实账户混合。</p>
           </button>
-          <button className="choice" disabled={busy === 'empty'} onClick={() => start('empty')}>
+          <button className="choice" disabled={!!busy} onClick={() => start('empty')}>
             <h3>建立空的本地档案</h3>
             <p>随后手动录入、导入 CSV/JSON，或使用水鱼 OAuth / LXNS Token 只读同步。</p>
           </button>
           <button className="btn ghost" disabled={!!busy} onClick={() => start('empty', 'import')}>直接导入个人成绩</button>
+          {isTauri && <>
+            <button className="btn" disabled={!!busy} onClick={() => backupFile.current?.click()}>
+              {busy === 'restore' ? '正在恢复工作区…' : '恢复工作区备份'}
+            </button>
+            <input ref={backupFile} type="file" hidden accept=".json,application/json" aria-label="工作区备份文件"
+              onChange={(event) => {
+                const file = event.target.files?.[0]
+                event.target.value = ''
+                if (file) void openWorkspace(file)
+              }} />
+          </>}
           <p className="footer-note">数据保存在本机应用数据目录；浏览器预览模式使用 localStorage，并非 Tauri/SQLite 安装包。</p>
         </div>
       </div>

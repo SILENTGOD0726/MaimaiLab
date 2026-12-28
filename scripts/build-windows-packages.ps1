@@ -1,4 +1,4 @@
-# MaimaiLab v0.2.0-preview Windows 三包一键构建脚本（参数化交接版）
+# MaimaiLab v1.0.0 Windows 三包一键构建脚本（参数化交接版）
 # 支持 user NSIS / machine NSIS / 5 文件便携 ZIP；自动识别 Rust host（仅 windows-gnu 时注入 MinGW 链接参数）。
 [CmdletBinding()]
 param(
@@ -53,12 +53,10 @@ if ($rustcHost -like '*windows-gnu') {
         $MingwBin,
         (Join-Path $handoffRoot 'toolchain\mingw-new-extracted\mingw64\bin'),
         (Join-Path $handoffRoot 'toolchain\mingw-new\mingw64\bin'),
-        '<Windows user directory>\Doubao\chats\2026-12-28\new-chat-15\build-deps\mingw-new\mingw64\bin'
     ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'ld.exe')) }
     $candSynch = @(
         $MingwSynchfixDir,
         (Join-Path $handoffRoot 'toolchain\mingw-synchfix'),
-        '<Windows user directory>\Doubao\chats\2026-12-28\new-chat-15\build-deps\mingw-synchfix'
     ) | Where-Object { $_ -and (Test-Path (Join-Path $_ 'libkernel32.a')) }
 
     if ($candMingw.Count -gt 0) {
@@ -92,7 +90,7 @@ if (-not (Test-Path (Join-Path $SrcDir 'node_modules\@tauri-apps'))) {
     if ($LASTEXITCODE -ne 0) { throw "npm ci failed: $LASTEXITCODE" }
 }
 
-$ver = '0.2.0-preview'
+$ver = (Get-Content -Raw -LiteralPath (Join-Path $SrcDir 'src-tauri/tauri.conf.json') | ConvertFrom-Json).version
 if ($Mode -in @('all', 'user')) {
     Write-Output "=== [user] npx tauri build ==="
     npx tauri build
@@ -106,7 +104,7 @@ if ($Mode -in @('all', 'machine')) {
     Write-Output "=== [machine] npx tauri build --config machine-nsis-config.json ==="
     npx tauri build --config $machineCfg
     if ($LASTEXITCODE -ne 0) { throw "machine tauri build failed: $LASTEXITCODE" }
-    # 必须立即复制改名：两次 tauri build 输出同名 MaimaiLab_0.2.0-preview_x64-setup.exe，后者会覆盖前者
+    # 必须立即复制改名：两次 tauri build 输出同名 MaimaiLab_1.0.0_x64-setup.exe，后者会覆盖前者
     $mSrc = Get-ChildItem -LiteralPath $nsisDir -Filter '*x64-setup.exe' | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $mSrc) { throw "未找到 machine NSIS 安装包于 $nsisDir" }
     Copy-Item -LiteralPath $mSrc.FullName -Destination (Join-Path $OutDir "MaimaiLab-v$ver-windows-x64-machine-setup.exe") -Force
@@ -128,7 +126,7 @@ if ($Mode -in @('all', 'portable')) {
     Copy-Item -LiteralPath (Join-Path $SrcDir 'src-tauri\resources\THIRD_PARTY_NOTICES.txt') -Destination (Join-Path $stage 'THIRD_PARTY_NOTICES.txt')
     Copy-Item -LiteralPath (Join-Path $SrcDir 'LICENSE') -Destination (Join-Path $stage 'LICENSE')
     $readme = @"
-MaimaiLab v0.2.0-preview 便携版（舞萌 DX 个人成绩实验室）
+MaimaiLab v$ver 便携版（舞萌 DX 个人成绩实验室）
 ======================================================
 
 运行要求：Windows 10 / Windows 11 x64，并安装 Microsoft Edge WebView2 运行时（Windows 11 一般已内置）。

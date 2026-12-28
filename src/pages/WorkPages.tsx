@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { APP_VERSION } from '../version'
 import {
-  cancelDivingFishOAuth, clearDemo, connectAndSyncDivingFish, disconnectDivingFish, exportBundle,
+  cancelDivingFishOAuth, clearDemo, connectAndSyncDivingFish, disconnectDivingFish, exportBundle, exportWorkspaceBackup,
   getDivingFishStatus, importCatalogData, importRecords, isTauri, refreshLxnsCatalog, reorderGoals as apiReorderGoals,
   restoreJson, savePngDataUrl, saveTextFile, syncDivingFishScores, syncLxnsScores, updateGoal, updateSettings,
   addGoal as apiAddGoalSingle, recordAttempt, importAliasesData, refreshLxnsAliases, attemptJudgmentSummary
@@ -217,6 +217,19 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
     if (isTauri) getDivingFishStatus().then(setDfStatus).catch(() => {})
   }, [busy])
 
+  async function saveBackup(workspace: boolean) {
+    setBusy('backup')
+    try {
+      const data = workspace ? await exportWorkspaceBackup() : await exportBundle()
+      const date = new Date().toISOString().slice(0, 10)
+      const prefix = workspace ? 'maimailab-workspace-' : 'maimailab-backup-'
+      const result = await saveTextFile(prefix + date + '.json', JSON.stringify(data, null, workspace ? undefined : 2))
+      if (result.saved) notify(result.mode === 'native' ? '备份已保存到：' + result.path : '已请求浏览器下载 JSON 备份', 'success')
+      else notify('已取消导出备份', 'info')
+    } catch (err) { notify(String(err), 'error') }
+    finally { setBusy('') }
+  }
+
   async function onDivingFishConnect() {
     setBusy('df-connect'); setDfReport(null)
     try {
@@ -316,7 +329,7 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
 
   return (
     <div className="page">
-      <div className="page-head"><div><h2>导入与数据管理</h2><p>成绩文件导入采用单事务逐行处理：有效行提交、失败行报告并保留预览；完整备份还原则全量预检，任何一条不合法就整体回滚。</p></div></div>
+      <div className="page-head"><div><h2>导入与数据管理</h2><p>成绩导入会保留失败行供修正。备份校验失败时整体回滚。</p></div></div>
       <div className="grid cols-2">
         <Card title="CSV / JSON 文件">
           <div className="import-drop" style={dragging ? { borderColor: 'var(--cyan)', background: 'rgba(91,220,230,.08)' } : undefined}
@@ -445,17 +458,12 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
           {bundle.latestSync && <p className="hint" style={{ marginTop: 10 }}>上次运行：{bundle.latestSync.status} · 新增 {bundle.latestSync.newCount} · 未匹配 {bundle.latestSync.unresolvedCount}{bundle.latestSync.message ? ` · ${bundle.latestSync.message}` : ''}</p>}
         </Card>
         <Card title="备份与还原">
-          <p className="hint">备份文件包含成绩、练习目标和设置，不写入 Token。开启“导出默认匿名”时文件内不写昵称（本地档案昵称不变）。还原不会清空已有数据，重复内容跳过；任一条成绩不合法会整体回滚并报错。</p>
+          {isTauri && <p className="hint">工作区备份包含所有档案、曲库、逐判定、Rating 历史和练习记录。请在首次启动界面恢复到空工作区。</p>}
+          <p className="hint">档案备份包含当前档案的成绩、目标和设置，可合并到现有档案。两种备份都排除令牌，昵称按匿名设置处理。</p>
           <div className="actions" style={{ marginTop: 12 }}>
-            <button className="btn primary" onClick={async () => {
-              try {
-                const data = await exportBundle()
-                const r = await saveTextFile(`maimailab-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(data, null, 2))
-                if (r.saved) notify(r.mode === 'native' ? `JSON 备份已保存到：${r.path}` : '已请求浏览器下载 JSON 备份', 'success')
-                else notify('已取消导出备份', 'info')
-              } catch (e) { notify(String(e), 'error') }
-            }}>导出 JSON 备份</button>
-            <label className="btn">选择备份还原<input type="file" accept=".json,application/json" hidden onChange={async (e) => {
+            {isTauri && <button className="btn primary" disabled={!!busy} onClick={() => void saveBackup(true)}>导出工作区备份</button>}
+            <button className="btn" disabled={!!busy} onClick={() => void saveBackup(false)}>导出当前档案备份</button>
+            <label className="btn">还原档案备份<input type="file" accept=".json,application/json" hidden onChange={async (e) => {
               const file = e.target.files?.[0]; e.target.value = ''
               if (!file) return
               try {
@@ -464,7 +472,7 @@ export function ImportPage({ bundle, onBundle, notify }: PageProps) {
                 onBundle(result.bundle); setReport(result.report ?? null)
                 const r = result.report
                 notify(`备份恢复完成：新增 ${r?.inserted ?? 0}，重复跳过 ${r?.duplicates ?? 0}，恢复目标 ${r?.restoredGoals ?? 0}`, 'success')
-              } catch (err) { setReport(null); notify(`还原已整体回滚：${String(err)}`, 'error') }
+              } catch (err) { setReport(null); notify(`还原失败：${String(err)}`, 'error') }
             }} /></label>
             <button className="btn" onClick={async () => {
               try {
@@ -569,7 +577,7 @@ export function SettingsPage({ bundle, onBundle, notify, onReset }: PageProps & 
           </div>
           <div className="switch-row" style={{ marginTop: 12 }}><div><strong>允许公共曲库联网刷新</strong><span>关闭后“在线刷新公共曲库”会被后端拒绝，但仍可导入本地 LXNS JSON 或手动同步个人成绩。</span></div>
             <input type="checkbox" checked={bundle.settings?.allowRemoteCatalog ?? true} onChange={(e) => void patchSettings({ allowRemoteCatalog: e.target.checked })} /></div>
-          <div className="switch-row"><div><strong>备份文件不写入昵称</strong><span>只移除备份 profile.displayName，不修改本地昵称；练习目标备注文本请自行确认不含隐私。</span></div>
+          <div className="switch-row"><div><strong>备份文件不写入昵称</strong><span>开启时，档案备份留空昵称，工作区备份使用编号昵称。备份包含练习备注，请自行核查隐私。</span></div>
             <input type="checkbox" checked={bundle.settings?.anonymizeExports ?? true} onChange={(e) => void patchSettings({ anonymizeExports: e.target.checked })} /></div>
           <div className="actions" style={{ marginTop: 14 }}>
             <button className="btn danger" onClick={async () => {

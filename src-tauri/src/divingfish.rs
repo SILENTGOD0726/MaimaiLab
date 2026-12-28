@@ -19,7 +19,7 @@ const ISSUER_ROOT: &str = "https://auth.diving-fish.com";
 pub const DIVINGFISH_CLIENT_ID: &str = "22c9bec89eb7f742a68f8f37ee4e88b7";
 const RECORDS_URL: &str = "https://www.diving-fish.com/api/maimaidxprober/player/records";
 const OAUTH_SCOPE: &str = "openid prober.records.read";
-const USER_AGENT: &str = "MaimaiLab/0.2.0-preview (+divingfish-oauth-public-client)";
+const USER_AGENT: &str = "MaimaiLab/1.0.0 (+divingfish-oauth-public-client)";
 
 pub struct DivingFishInner {
     pub token_path: PathBuf,

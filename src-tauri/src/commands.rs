@@ -1,4 +1,5 @@
 use crate::db;
+use crate::import_export::workspace_backup;
 use crate::providers::{fetch_lxns_alias_list, fetch_lxns_player_scores, fetch_lxns_song_list};
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -111,14 +112,24 @@ pub fn clear_demo(state: tauri::State<'_, DbState>) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub fn export_bundle(state: tauri::State<'_, DbState>) -> Result<Value, String> {
+pub fn export_bundle(
+    state: tauri::State<'_, DbState>,
+    workspace: Option<bool>,
+) -> Result<Value, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
-    Ok(db::export_backup(&conn)?)
+    if workspace.unwrap_or(false) {
+        Ok(workspace_backup::export(&conn)?)
+    } else {
+        Ok(db::export_backup(&conn)?)
+    }
 }
 
 #[tauri::command]
 pub fn restore_json(state: tauri::State<'_, DbState>, backup: Value) -> Result<Value, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
+    if backup["format"].as_str() == Some(workspace_backup::FORMAT) {
+        return Ok(json!({ "bundle": workspace_backup::restore(&conn, backup)? }));
+    }
     let profile_id = current_profile_id(&conn)?;
     let report = db::restore_scores(&conn, &profile_id, backup)?;
     Ok(json!({ "report": report, "bundle": db::bundle(&conn)? }))

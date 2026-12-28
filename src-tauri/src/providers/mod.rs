@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 pub const LXNS_BASE: &str = "https://maimai.lxns.net/api/v0";
-const USER_AGENT: &str = "MaimaiLab/0.2.0-preview (local personal tool)";
+const USER_AGENT: &str = "MaimaiLab/1.0.0 (local personal tool)";
 
 /// Pure parser for Windows `ProxyServer` registry value, e.g. "127.0.0.1:7897"
 /// or "http=127.0.0.1:7897;https=127.0.0.1:7897;ftp=...".

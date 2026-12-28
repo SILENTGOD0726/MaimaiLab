@@ -481,19 +481,33 @@ export function exportBackup(bundle: Bundle): BackupDocument {
 }
 
 export function restoreBundle(bundle: Bundle, backup: unknown): { bundle: Bundle; report: ImportReport } {
-  if (!backup || typeof backup !== 'object') throw new Error('备份文件必须是 JSON 对象')
-  const raw = backup as Record<string, unknown>
-  const scores = Array.isArray(raw.scores) ? raw.scores : []
+  const isObject = (value: unknown): value is Record<string, unknown> =>
+    value !== null && typeof value === 'object' && !Array.isArray(value)
+  if (!isObject(backup)) throw new Error('备份文件必须是 JSON 对象')
+  const raw = backup
+  const v1 = raw.schemaVersion === 1 && (
+    raw.format === 'maimailab-backup-v1' ||
+    (raw.format === undefined && isObject(raw.profile) && isObject(raw.b50) && Array.isArray(raw.charts))
+  )
+  if (!v1 && !(raw.format === 'maimai-lab-backup' && raw.schemaVersion === 2)) {
+    throw new Error('无法识别档案备份格式或版本')
+  }
+  if (!Array.isArray(raw.scores)) throw new Error('档案备份缺少成绩数组')
+  if ((raw.goals !== undefined && !Array.isArray(raw.goals)) ||
+      [raw.settings, raw.profile].some((value) => value != null && !isObject(value))) {
+    throw new Error('档案备份的目标、设置或档案字段无效')
+  }
   // Dry-run strictly on a clone first: any bad score aborts without writing anything.
-  const dry = applyImport(bundle, scores, 'restore', true)
+  const dry = applyImport(bundle, raw.scores, 'restore', true)
   let next = dry.bundle
   let restoredGoals = 0
   if (Array.isArray(raw.goals)) {
     for (const item of raw.goals) {
-      if (!item || typeof item !== 'object') continue
-      const g = item as Record<string, unknown>
-      const title = String(g.title ?? '').trim()
-      if (!title) continue
+      if (!isObject(item) || typeof item.title !== 'string' || !item.title.trim()) {
+        throw new Error('备份中的练习目标缺少名称')
+      }
+      const g = item
+      const title = item.title.trim()
       const targetKind = String(g.target_kind ?? g.targetKind ?? 'custom')
       const notes = (g.notes as string) ?? ''
       if (next.goals.some((x) => x.title === title && x.targetKind === targetKind && (x.notes ?? '') === notes)) continue
@@ -507,7 +521,11 @@ export function restoreBundle(bundle: Bundle, backup: unknown): { bundle: Bundle
       restoredGoals++
     }
   }
-  if (raw.settings && typeof raw.settings === 'object') applySettingsFields(next, raw.settings as Partial<Settings>)
+  if (isObject(raw.settings)) {
+    const settings = { ...raw.settings }
+    if (v1 && settings.ruleset === 'community_classic_2026_12') settings.ruleset = 'auto'
+    applySettingsFields(next, settings as Partial<Settings>)
+  }
   const p = raw.profile as { displayName?: string | null; server?: string } | undefined
   if (p?.server) next.profile!.server = p.server
   if (p?.displayName) next.profile!.displayName = p.displayName
