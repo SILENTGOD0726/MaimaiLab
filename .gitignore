@@ -26,3 +26,6 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 coverage/
+
+dist-packages/
+!docs/screenshots/**

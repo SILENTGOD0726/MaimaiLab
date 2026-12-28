@@ -1,210 +1,154 @@
-# 交接说明 · MaimaiLab v0.2.0-preview
+# 交接说明 · MaimaiLab v0.2.0-preview（已核正）
 
-更新时间：2026-12-28
+更新时间：2026-12-28  
+基线代码提交：`c48521158f61eadd7c160edc38a0f300a330d8a6`（本分支在此之上仅追加了文档修正、`.gitattributes` 与构建脚本，未改业务代码）
 
 ## 1. 当前目标与完成度
 
-本仓库是按上传的产品需求文档实现的 **Tauri 2 + Rust + React/TypeScript + SQLite 离线优先桌面应用预览版**，不是静态 HTML 原型。
+本仓库是按原始 PRD 实现的 **Tauri 2 + Rust + React/TypeScript + SQLite 离线优先桌面应用预览版**。
 
-当前已经有：
+v0.2.0 已完成并实测（详见交付包 `QA_REPORT.md`）：
 
-- 可运行的 React 前端和浏览器 localStorage 预览适配。
-- Tauri command、Rust SQLite migration、演示数据、导入去重、目标和设置持久化。
-- B35/B15、Rating 模拟、曲库/成绩/计划/分析/导入/成绩卡/设置等主要页面。
-- 前端测试、Rust 核心测试脚本、CI 配置、导入模板、测试样本和 QA 截图。
-- Windows release 主程序、NSIS 安装包、安装包 SHA256 和本机安装/启动/卸载冒烟记录。
-- README、产品、架构、数据源、评分规则、隐私、UI、QA 文档。
+- 完整 B35(35) + B15(15) 共 50 首同屏，B50 只取同 chart 最佳。
+- 曲库官方 LXNS 别名入库（`aliases` 表，经 `song_external_ids` 反查 `songs.id`）、外号/全半角/多词 AND/多维筛选、本地 JSON 离线导入与多通道在线拉取回退。
+- 多目标 B50 模拟（多目标、目标达成率、FC 目标、净增 Rating 与进榜/掉榜明细）。
+- 总 Rating 真实快照曲线（6 条路径写 `rating_snapshots`，不伪造历史点）与三模式推分（稳妥/挑战/AP-101%）。
+- 成绩卡工坊：B50 50 格（横版 1920×1080 左右 B35/B15 等宽网格）与单曲 1080×1350 渲染导出。
+- 截图对照逐判定录入：写 `play_sessions`/`play_attempts`/`judgments`，未填项保持 SQL `NULL`，`attempt_judgment_summary` 与练习分析页汇总。
+- 多档案新建与切换（顶栏下拉框，`app_settings['app_state']['active_profile_id']` 显式指针），档案间成绩隔离、公共曲库共享。
+- 水鱼官方 OAuth PKCE S256 只读同步（0.1.3 已在真实账号验证；0.2.0 E2E 用合成数据未触碰真实令牌）。
+- 3 类正式 Windows 包（user NSIS、machine NSIS、5 文件便携 zip）构建并通过实机安装/启动/静默卸载冒烟；**未做商业代码签名（`NotSigned`）**。
 
-Windows 已产出当前用户安装包、整机安装包和免安装 ZIP，并在 MSI 实机完成启动、静默安装/卸载冒烟；但**未做商业代码签名**，不能声称已通过 SmartScreen 信誉、所有 Windows 版本或自动更新验收。详见 [`QA_REPORT.md`](QA_REPORT.md) 与 [`WINDOWS_DISTRIBUTION.md`](WINDOWS_DISTRIBUTION.md)。
-
-## 2. 目录地图
+## 2. 目录地图（已按真实文件树核对）
 
 ```text
 MaimaiLab/
 ├─ package.json / package-lock.json
-├─ vite.config.ts / tsconfig.json
-├─ index.html
+├─ vite.config.ts / tsconfig.json / index.html
+├─ AGENTS.md                      AI 协作者约束（含评分整数、NULL 判定、GNU 打包注意）
 ├─ public/templates/              CSV/JSON 模板
 ├─ src/
-│  ├─ main.tsx
-│  ├─ styles.css                  深色/浅色主题与响应式布局
-│  ├─ app/App.tsx                 路由、首启、Toast、主题挂载
+│  ├─ main.tsx / styles.css / version.ts
+│  ├─ app/App.tsx                 顶栏档案切换、导航、首启、Toast、主题挂载
 │  ├─ components/ui.tsx           通用组件和手写 SVG 图表
 │  ├─ domain/
-│  │  ├─ types.ts
-│  │  ├─ rating.ts                前端评分/B50/模拟
+│  │  ├─ types.ts                 核心领域类型
+│  │  ├─ rating.ts                前端评分/B50/模拟基础函数
 │  │  └─ rating.test.ts
+│  ├─ features/                   v0.2.0 新增独立功能模块（各自带 *.test.ts）
+│  │  ├─ library/                 searchEngine.ts, LibraryExplorer.tsx
+│  │  ├─ recommend/               recommendEngine.ts, RecommendBoard.tsx
+│  │  ├─ b50/                     multiSimEngine.ts, MultiSimPanel.tsx, RatingHistoryChart.tsx
+│  │  ├─ cardStudio/              cardRenderer.ts, CardStudioPanel.tsx
+│  │  └─ evidence/                attemptEvidenceTypes.ts, AttemptEvidencePanel.tsx
 │  ├─ services/
 │  │  ├─ api.ts                   Tauri invoke / webStore 双适配
-│  │  ├─ csv.ts
+│  │  ├─ csv.ts / divingfishReport.ts
 │  │  └─ webStore.ts              浏览器预览 localStorage
 │  └─ pages/
-│     ├─ CorePages.tsx            总览/曲库/成绩/B50
-│     └─ WorkPages.tsx            分析/计划/导入/成绩卡/设置
+│     ├─ CorePages.tsx            挂载总览/曲库/成绩/B50（含新 features 组件）
+│     └─ WorkPages.tsx            挂载分析/计划/导入/成绩卡/设置（含新 features 组件）
 ├─ src-tauri/
-│  ├─ Cargo.toml / Cargo.lock
-│  ├─ tauri.conf.json
+│  ├─ Cargo.toml / Cargo.lock / tauri.conf.json
 │  ├─ capabilities/default.json
-│  ├─ migrations/0001_init.sql
-│  ├─ icons/
+│  ├─ resources/                  WebView2Loader.dll, THIRD_PARTY_NOTICES.txt
+│  ├─ migrations/                 0001_init.sql, 0002_reliable_sync_and_groups.sql, 0003_v020_product.sql
+│  ├─ tests/fixtures/lxns-alias-live.json  官方真实别名测试 fixture（1,105 曲/3,151 别名）
 │  └─ src/
-│     ├─ main.rs / lib.rs         Tauri 启动、command 注册
-│     ├─ commands.rs              IPC 命令层
-│     ├─ db.rs                    SQLite、演示种子、导入事务、查询聚合
-│     ├─ domain/rating.rs         Rust 评分/B50/模拟
-│     ├─ import_export/parse.rs   CSV/JSON 字段与达成率解析
-│     ├─ providers/mod.rs         LXNS HTTP 客户端
-│     └─ auth/mod.rs              Token 内存策略说明
-├─ tests/fixtures/
+│     ├─ main.rs / lib.rs         Tauri 启动、全部 command 注册（generate_handler!）
+│     ├─ commands.rs              业务 IPC 命令（含 record_attempt、import_aliases_data、create_profile、sync_lxns_scores 等）
+│     ├─ divingfish.rs            水鱼 OAuth PKCE、令牌文件与刷新互斥锁、5 个 divingfish_* command
+│     ├─ db.rs                    SQLite、演示种子、导入事务、别名映射与快照写入、查询聚合
+│     ├─ domain/rating.rs         Rust 评分/B50/模拟（注意 simulate_target 尚未暴露为 IPC command）
+│     ├─ import_export/           parse.rs 等 CSV/JSON 解析与备份恢复
+│     ├─ providers/mod.rs         LXNS HTTP 客户端、系统代理读取（reg.exe）与多通道回退
+│     └─ auth/mod.rs              Token 仅内存策略说明
 ├─ scripts/
+│  ├─ build-windows-packages.ps1  参数化一键构建 user/machine/portable 与 SHA256SUMS（推荐）
+│  ├─ machine-nsis-config.json    perMachine NSIS 覆盖配置
 │  ├─ generate_icons.py
-│  └─ verify_core.sh              无 GTK 时验证 Rust 核心和 SQLite
-├─ docs/
-│  ├─ PRODUCT.md
-│  ├─ ARCHITECTURE.md
-│  ├─ DATA_SOURCES.md
-│  ├─ RATING_RULES.md
-│  ├─ PRIVACY.md
-│  ├─ UI_GUIDE.md
-│  ├─ QA_REPORT.md
-│  ├─ WINDOWS_DISTRIBUTION.md
-│  ├─ HANDOFF.md
-│  └─ screenshots/
-└─ .github/workflows/ci.yml
+│  └─ verify_core.sh              无 GTK 环境下核心逻辑验证脚本
+└─ docs/
+   ├─ PRODUCT.md / ARCHITECTURE.md / DATA_SOURCES.md / RATING_RULES.md / PRIVACY.md / UI_GUIDE.md
+   ├─ QA_REPORT.md                v0.2.0 QA 报告（与交付包根目录 QA_REPORT.md 一致）
+   ├─ WINDOWS_DISTRIBUTION.md     分发说明（已更新为最终交付 SHA256）
+   ├─ HANDOFF.md                  本文档
+   └─ screenshots/                顶层 *.png 为 0.1.2 旧截图存档；v0.2.0/ 子目录为最终交付 6 张新截图
 ```
 
-## 3. 本地运行
+## 3. 本地运行与打包
 
-### 浏览器 UI
+### 浏览器 UI 预览（仅 UI 调试用）
 
-```bash
+```powershell
 npm ci
 npm run dev
 ```
 
-浏览器模式使用 localStorage，界面会显示“浏览器预览 · localStorage”。该模式适合 UI 开发，不代表桌面 SQLite 验收。
-
-### Tauri 开发
-
-Windows 需 Node 20+、Rust MSVC、Visual Studio C++ Build Tools、WebView2：
+### Tauri 桌面开发
 
 ```powershell
 npm ci
 npm run tauri dev
 ```
 
-### Windows 打包
-
-推荐使用最新 MSVC Build Tools + Windows SDK，或完整的现代 MSYS2 MinGW-w64 工具链：
+### Windows 打包（推荐脚本）
 
 ```powershell
-npm ci
-npm run tauri build
+# 自动处理 user NSIS、machine NSIS 覆盖配置、便携 5 文件 zip 和 SHA256SUMS.txt
+# 若用 windows-gnu 工具链且设置了 MinGW 环境变量，脚本会自动注入对应链接参数
+powershell -ExecutionPolicy Bypass -File scripts/build-windows-packages.ps1 -OutDir C:\build-output
 ```
 
-NSIS 产物位于：
+单包手动命令（在 `repo/` 下）：
 
-```text
-src-tauri\target\release\bundle\nsis\MaimaiLab_0.2.0-preview_x64-setup.exe
+```powershell
+npx tauri build                                                        # 当前用户版 + release\maimai-lab.exe
+npx tauri build --config scripts/machine-nsis-config.json              # 整机版（立刻复制改名防覆盖！）
+npx tauri build --no-bundle                                            # 仅 release\maimai-lab.exe（无 NSIS）
 ```
 
-分发增强版包含：
+NSIS 产物默认位于 `src-tauri\target\release\bundle\nsis\MaimaiLab_0.2.0-preview_x64-setup.exe`（若设置了环境变量 `CARGO_TARGET_DIR` 则在 `$env:CARGO_TARGET_DIR\release\bundle\nsis\` 下）。
 
-- 当前用户安装包 SHA256：`a4ca71a0a1918177624e06de112a08c1c198a27787fc76ddc995a6c7d101fc99`
-- 整机安装包 SHA256：`d20a1141be028ba34d341427ac2da0aebe8aae0f027b36d41cac6fb3a5175ad9`
-- 免安装 ZIP SHA256：`9796e5b8577462ae6d74b59f144fc19685ba683dcd357877e40ec38d0fe43dbb`
+## 4. 已核对的最终交付哈希（SHA-256）
 
-整机版通过 `--config` 覆盖 `installMode=perMachine`；安装器含中英文语言选择、许可页和 WebView2 引导。完整说明见 [`WINDOWS_DISTRIBUTION.md`](WINDOWS_DISTRIBUTION.md)。
+| 文件 | SHA-256 |
+|---|---|
+| `MaimaiLab-v0.2.0-preview-windows-x64-user-setup.exe` | `7f0dd51cc1a0d5d145a007089d755798b09bb238bffef543587f3581acddf649` |
+| `MaimaiLab-v0.2.0-preview-windows-x64-machine-setup.exe` | `ec33f8da1b4fc0e3cd787e292fe3fd231e2b1a531fc8b45e29343743e1b3ca12` |
+| `MaimaiLab-v0.2.0-preview-windows-x64-portable.zip` | `7f136ca32e5c624f0b641d266e5968602a459740095c3c503aeb7a0c50be9502` |
+| `MaimaiLab-v0.2.0-preview-source.zip` | `f4c17693f639a1b2d7ae6bd76745c9dd6ab65f162d28979cc6bf48ac1eb6dc69` |
 
-打包机旧 MinGW/Binutils 与 Tauri 自动下载 NSIS 的网络问题、文件 SHA1 和处理方式见 QA 报告。不要把临时 API-set 导入库补丁误认为应用运行时依赖；正常升级工具链后应优先使用标准环境。
+## 5. 测试入口
 
-## 4. 测试入口
-
-```bash
-npm run typecheck
-npm test
-npm run build
-./scripts/verify_core.sh
+```powershell
+npm run typecheck        # tsc --noEmit（v0.2.0 实测 0 错）
+npm test                 # vitest run（v0.2.0 实测 65/65 通过，8 个测试文件）
+npm run build            # tsc --noEmit && vite build
+cd src-tauri; cargo test --lib   # v0.2.0 实测 21/21 通过
 ```
 
-完整 Rust/Tauri 测试：
+真实 WebView2 窗口 CDP 端到端脚本与说明在交接包 `tools/e2e/`（不放在 GitHub 源码仓中也可，本机已有完整副本）。
 
-```bash
-cd src-tauri
-cargo fmt --check
-cargo test
-```
+## 6. 下一阶段真实的待办与改进建议（已剔除已完成项）
 
-当前云主机完整 `cargo test` 会因缺少 `gdk-3.0.pc` 失败；`verify_core.sh` 只挂载可移植 Rust 模块并使用 bundled SQLite，因此可验证领域和数据库逻辑，但不编译 Tauri command 层的 GUI 依赖。
+> 以下已核实代码与注册表：`rating_snapshots` 写入与总 Rating 曲线、`aliases` 别名表与幂等导入、`sync_lxns_scores` 命令及 UI 入口、水鱼 OAuth/PKCE **均已完成**，不要再当新功能重复造轮子。
 
-## 5. 下一阶段建议切入顺序
+1. **代码签名与公开发布加固**：申请 OV/EV 证书签名主程序与 NSIS，配置 Tauri updater 签名与自动更新；发布前把新构建哈希写回本文档与 `WINDOWS_DISTRIBUTION.md`。
+2. **统一模拟计算路径**：Rust 领域层已有 `simulate_target`，但未在 `lib.rs` 的 `generate_handler!` 暴露 command；前端模拟器目前调用 `src/features/b50/multiSimEngine.ts`（TS 实现）。如要前后端计算强一致，可新增 `simulate_target` command 并做 TS/Rust 结果对拍测试。
+3. **LXNS 个人 Token 同步实机联调与凭据安全**：`sync_lxns_scores`（内存 Token）代码和 `WorkPages.tsx` 入口已存在，但 v0.2.0 未用真实个人 Token 复测（本机代理对 `maimai.lxns.net` 出口 TLS 断流）。后续如需持久化，须显式用户授权并使用 Windows Credential Manager/DPAPI，不能明文写 SQLite 或 JSON。401/403/429 分支补专项测试。
+4. **数据库与事务小项收口**：
+   - `create_profile` 目前在互斥锁内逐条插入（单条原子、整体未包显式事务），建议包进显式事务，异常时整体回滚；
+   - 推荐页「锁定/隐藏」偏好目前存 localStorage（键 `maimailab_rec_prefs_v1`）不按档案隔离、不含于 JSON 备份，可迁到后端按档案持久化；
+   - 为 1 万/5 万/10 万条成绩记录测导入事务与查询性能，按需加索引和分页/虚拟滚动。
+5. **OCR（尚未实现）**：若做截图自动识别，需保留原图引用、识别置信度、人工确认流程与证据关联，不得把 OCR 结果未经确认直接当正式成绩入库；当前产品明确为「对照截图手填」。
+6. **多环境 CI 验证**：本仓库 `.github/workflows/ci.yml` 可在 GitHub Actions 的 `windows-latest`（MSVC）上跑前端测试与 Tauri 构建矩阵，用于验证非 GNU 环境的通用可编译性。
 
-1. **Windows 分发加固**
-   - 已完成当前用户安装包、整机安装包、免安装 ZIP，以及一台 Windows 实机的启动、静默安装/卸载冒烟。
-   - 后续若公开分发，应配置 OV/EV 代码签名、验证 SmartScreen、补充自动更新签名与多 Windows 版本测试；当前安装包为未签名预览产物。
-   - 为 `commands.rs` 增加可在 Windows/Linux 编译的 command 层测试，避免 `get_bundle` 这类 `DbError`/`String` 转换错误再次只在完整 Tauri 构建中暴露。
+## 7. 关键设计约束与隐私
 
-2. **Tauri 命令层补测与评分统一**
-   - `simulate_target` 已在 Rust 领域层实现并有测试，但尚未暴露为 command；当前 UI 模拟器调用 TypeScript 版本。
-   - 增加 `simulate_target` command，让桌面端计算统一走 Rust，前端只做展示。
-
-3. **真实导入联调**
-   - 用用户授权导出的 CSV/JSON 样本核对表头、日期、难度、定数、FC/FS、重复哈希。
-   - 未知谱面进入待映射队列，不要静默创建错误谱面。
-
-4. **LXNS 个人同步**
-   - 接入内存 Token 输入和 `sync_lxns_scores`；处理 401/403/429。
-   - 不把 Token 写入 SQLite、设置表、日志、导出文件或错误上报。
-   - 后续再实现 Windows Credential Manager/DPAPI。
-
-5. **历史 Rating 快照**
-   - 同步成功后写 `rating_snapshots` 和 `b50_items`；总览曲线切换为真实总 Rating 历史。
-   - 当前“近期单曲 Rating 观测”文案必须保留，避免把 B50 替换误画成历史进步。
-
-6. **别名和谱面映射**
-   - 公共别名接口已探测：`/maimai/alias/list`。
-   - 将别名落入 `song_aliases`，曲库搜索和导入匹配使用别名表。
-
-7. **大数据量性能**
-   - 成绩表和 B50 列表改分页/虚拟滚动；为游玩时间、谱面 ID、达成率、Rating 增加符合查询模式的索引。
-   - 用 1 万、5 万、10 万条合成数据测导入事务和查询耗时。
-
-8. **水鱼 OAuth/PKCE 与 OCR**
-   - 水鱼旧 Developer Token 端点按需求资料计划停止；不要新增旧 Token 集成。
-   - OCR 需保留原图、识别置信度、人工校正和证据记录，不能把识别结果当作用户确认成绩。
-
-## 6. 关键设计约束
-
-- 达成率使用 `achievement_bp` 整数（`100.5000% = 1_005_000`），定数使用 `constant_x10`（`14.7 = 147`）。
-- B35/B15 分组未知时不进入正式总分；SD/DX 是谱面类型，不是新旧组依据。
-- 同一 chart 只保留最佳成绩用于 B50；原始成绩观察不物理删除。
-- 演示数据必须与真实档案隔离，清空演示不能删除用户真实数据。
-- 未授权私有接口不能伪造成功响应；未实现的 OAuth、OCR、安装包签名必须在 UI/文档中标记为未完成。
-- 不使用官方 Logo、曲绘、音频或游戏资源；当前图标为脚本生成的原创几何图形。
-
-## 7. 数据与隐私
-
-Windows 正式数据库预期位于：
-
-```text
-%LOCALAPPDATA%\net.maimailab.desktop\maimailab\maimailab.db
-```
-
-导出 JSON/CSV 前应执行匿名化，移除昵称、好友码、本地绝对路径、Token 和同步凭据。详见 `docs/PRIVACY.md`。
-
-## 8. Git 交接
-
-建议提交前排除：
-
-```text
-node_modules/
-dist/
-src-tauri/target/
-*.db
-*.sqlite
-.env
-导出文件
-临时截图/日志
-```
-
-当前 `.gitignore` 已覆盖主要构建产物和本地数据库。`docs/screenshots/` 是有意保留的 QA 合成界面截图。
+- 达成率 `achievement_bp` 整数（`100.5000% = 1_005_000`），定数 `constant_x10`（`14.7 = 147`）。
+- B35/B15 分组未知不进正式总分；SD/DX 是谱面类型不是新旧组依据；同 chart B50 只取最佳但原始观察不物理删。
+- `judgments.note_type` 只允许小写 `'total','tap','hold','slide','touch','break'`；未填项写 SQL NULL；FAST/LATE 不计入基础判定合计；BREAK CP 命中率分母证据不足不展示。
+- ID 形态：`profiles.id` 形如 `profile_<uuid>`，`songs.id` 形如 `song_lxns_<uuid>`（外部 ID 查 `song_external_ids`，水鱼 DX ID 偏移 +10000；宴谱面 ID 100018–161852）。官方别名接口结构为顶层 `{aliases:[{song_id:number, aliases:string[]}]}`，别名入库用 `provider='lxns'` 的外部 ID 反查。
+- 数据库默认路径：`%LOCALAPPDATA%\net.maimailab.desktop\maimailab\maimailab.db`；可用环境变量 `MAIMAILAB_DB_PATH` 覆盖（E2E 和冒烟均依赖这一点做隔离）。
+- 不使用官方 Logo、曲绘、音频或游戏资源；图标为原创几何图形。详见 `docs/PRIVACY.md`。
